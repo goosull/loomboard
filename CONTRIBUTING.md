@@ -10,4 +10,4 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 ```
 
-CI also checks the minimum supported Rust version, dependency policy and repository history for secrets. Do not include credentials or private information in contributions.
+CI also checks the minimum supported Rust version and dependency policy. Its secret scan covers every commit reachable from a pull request head since its merge base, or from the previous to the new main-branch commit on push; a new branch's full reachable history is scanned. Do not include credentials or private information in contributions.
