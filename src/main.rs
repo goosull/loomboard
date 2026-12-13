@@ -185,12 +185,51 @@ async fn put_card(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn claim_card(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Path(card): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let claimant = actor(&headers, &identities)?;
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let changed = db.execute("INSERT INTO card_claims(card, claimant) SELECT actor, ?2 FROM cards WHERE actor = ?1 ON CONFLICT(card) DO UPDATE SET claimant = excluded.claimant WHERE claimant = excluded.claimant", params![card, claimant]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    if changed == 0 {
+        return Err((StatusCode::CONFLICT, "card unavailable"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn release_card(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Path(card): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let claimant = actor(&headers, &identities)?;
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let changed = db
+        .execute(
+            "DELETE FROM card_claims WHERE card = ?1 AND claimant = ?2",
+            params![card, claimant],
+        )
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    if changed == 0 {
+        return Err((StatusCode::NOT_FOUND, "claim not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn cards(State(db): State<Db>) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let mut stmt = db
-        .prepare("SELECT body, updated_at, actor FROM cards ORDER BY actor")
+        .prepare("SELECT cards.body, cards.updated_at, cards.actor, card_claims.claimant FROM cards LEFT JOIN card_claims ON card_claims.card = cards.actor ORDER BY cards.actor")
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     let rows = stmt
         .query_map([], |row| {
@@ -201,7 +240,7 @@ async fn cards(State(db): State<Db>) -> Result<Json<Vec<serde_json::Value>>, Api
             if let Some(object) = card.as_object_mut() {
                 object.insert("actor".into(), actor.into());
             }
-            Ok(serde_json::json!({"card": card, "updated_at": updated_at}))
+            Ok(serde_json::json!({"card": card, "updated_at": updated_at, "claimed_by": row.get::<_, Option<String>>(3)?}))
         })
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
@@ -260,6 +299,11 @@ struct HandoffId {
     id: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct CardId {
+    card: String,
+}
+
 fn mcp_headers(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> HeaderMap {
     context
         .extensions
@@ -278,6 +322,39 @@ fn mcp_write_error((status, message): ApiError) -> rmcp::ErrorData {
 
 #[tool_router(server_handler)]
 impl BoardMcp {
+    #[tool(description = "Claim a card for the authenticated agent")]
+    async fn claim_card(
+        &self,
+        Parameters(card): Parameters<CardId>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        claim_card(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Path(card.card),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("card claimed".into())
+    }
+
+    #[tool(description = "Release a card claimed by the authenticated agent")]
+    async fn release_card(
+        &self,
+        Parameters(card): Parameters<CardId>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        release_card(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Path(card.card),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("claim released".into())
+    }
     #[tool(description = "Write the authenticated agent's current card")]
     async fn write_card(
         &self,
@@ -395,6 +472,7 @@ fn app(state: Db, identities: Identities) -> Router {
         .nest_service("/mcp", mcp)
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/cards", get(cards).post(put_card))
+        .route("/cards/{card}/claim", post(claim_card).delete(release_card))
         .route("/entries", get(entries).post(add_entry))
         .route("/handoffs", post(handoff))
         .route("/handoffs/{id}", get(get_handoff))
@@ -440,6 +518,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut db = Connection::open(env::var("BOARD_DB").unwrap_or_else(|_| "board.sqlite".into()))?;
     db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER); CREATE TABLE IF NOT EXISTS entries(actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);")?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL);",
+    )?;
     migrate_entries(&mut db)?;
     purge_old_entries(&db)?;
     let state = Arc::new(Mutex::new(db));
@@ -471,9 +552,74 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn competing_card_claims_have_one_owner() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); INSERT INTO cards VALUES ('agent-a','{}',1)").unwrap();
+        let router = app(
+            Arc::new(Mutex::new(db)),
+            Arc::new(HashMap::from([
+                ("agent-a".into(), "a".repeat(32)),
+                ("agent-b".into(), "b".repeat(32)),
+            ])),
+        );
+        fn request(method: &str, token: char) -> Request<Body> {
+            Request::builder()
+                .method(method)
+                .uri("/cards/agent-a/claim")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", token.to_string().repeat(32)),
+                )
+                .body(Body::empty())
+                .unwrap()
+        }
+        let (a, b) = tokio::join!(
+            router.clone().oneshot(request("POST", 'a')),
+            router.clone().oneshot(request("POST", 'b'))
+        );
+        let (a, b) = (a.unwrap().status(), b.unwrap().status());
+        assert!(matches!(
+            (a, b),
+            (StatusCode::NO_CONTENT, StatusCode::CONFLICT)
+                | (StatusCode::CONFLICT, StatusCode::NO_CONTENT)
+        ));
+        let (owner, other) = if a == StatusCode::NO_CONTENT {
+            ('a', 'b')
+        } else {
+            ('b', 'a')
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request("DELETE", other))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request("DELETE", owner))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            router
+                .oneshot(request("POST", other))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
     async fn mcp_writes_use_request_identity_and_recipient() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
             db.clone(),
@@ -518,6 +664,33 @@ mod tests {
                 .unwrap(),
             "agent-a"
         );
+        assert!(call(
+            router.clone(),
+            Some("a".repeat(32)),
+            "claim_card",
+            serde_json::json!({"card":"agent-a"})
+        )
+        .await
+        .get("result")
+        .is_some());
+        assert!(call(
+            router.clone(),
+            Some("b".repeat(32)),
+            "claim_card",
+            serde_json::json!({"card":"agent-a"})
+        )
+        .await
+        .get("error")
+        .is_some());
+        assert!(call(
+            router.clone(),
+            Some("a".repeat(32)),
+            "release_card",
+            serde_json::json!({"card":"agent-a"})
+        )
+        .await
+        .get("result")
+        .is_some());
         let handoff = serde_json::json!({"id":"one","recipient":"agent-b","content":"work"});
         assert!(call(
             router.clone(),
@@ -551,7 +724,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_exposes_board_read_tools() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE cards(actor TEXT, body TEXT, updated_at INTEGER); INSERT INTO cards VALUES ('agent-a','{}',1); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','design','example',unixepoch(),'task-a')").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT, body TEXT, updated_at INTEGER); INSERT INTO cards VALUES ('agent-a','{}',1); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','design','example',unixepoch(),'task-a')").unwrap();
         let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
         let forbidden = router.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "localhost").header("origin", "https://untrusted.example").header("content-type", "application/json").header("accept", "application/json, text/event-stream").body(Body::from(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)).unwrap()).await.unwrap();
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
@@ -705,7 +878,7 @@ mod tests {
     #[tokio::test]
     async fn card_routes_use_authenticated_writer_and_preserve_response_shape() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL)").unwrap();
         let router = app(
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
