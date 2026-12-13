@@ -18,7 +18,9 @@ Context entries accept an optional `item` string. Filter `GET /entries` with opt
 
 ## MCP
 
-The stateless Streamable HTTP MCP endpoint at `/mcp` exposes `read_cards`, `read_context`, `write_card`, `write_context`, `claim_card`, `release_card`, `create_handoff`, and `ack_handoff`. Context filters and cursor parameters match the HTTP API. Write requests must supply the agent's Bearer credential in the HTTP Authorization header; the writer is derived from that credential, and only the recipient can acknowledge a handoff. The local stdio bridge is not implemented yet. Read access is unrestricted and the endpoint must remain on a trusted network.
+The stateless Streamable HTTP MCP endpoint at `/mcp` exposes `read_cards`, `read_context`, `write_card`, `write_context`, `claim_card`, `release_card`, `create_handoff`, and `ack_handoff`. Context filters and cursor parameters match the HTTP API. Write requests must supply the agent's Bearer credential in the HTTP Authorization header; the writer is derived from that credential, and only the recipient can acknowledge a handoff. Read access is unrestricted and the endpoint must remain on a trusted network.
+
+For a local stdio client, run `cargo run --bin loomboard-stdio` with `LOOMBOARD_MCP_URL` set to the trusted board's MCP URL and `LOOMBOARD_TOKEN_FILE` set to a private file containing that agent's token. The bridge forwards tools through the official SDK without proxy or redirect support. A failed write request can have an unknown outcome; check the board before retrying.
 
 ## Architecture
 
