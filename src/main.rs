@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     env,
+    io::Read,
+    path::Path as FilePath,
     sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
@@ -25,6 +27,27 @@ use subtle::ConstantTimeEq;
 type Db = Arc<Mutex<Connection>>;
 type ApiError = (StatusCode, &'static str);
 type Identities = Arc<HashMap<String, String>>;
+
+fn read_context_identities(path: &FilePath) -> Result<HashMap<String, String>, &'static str> {
+    let mut file = std::fs::File::open(path).map_err(|_| "cannot open context identities")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect context identities")?;
+    if !metadata.is_file() {
+        return Err("context identities must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("context identities file must be private");
+        }
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|_| "cannot read context identities")?;
+    serde_json::from_str(&contents).map_err(|_| "invalid context identity configuration")
+}
 
 #[derive(Clone, Default)]
 struct ContextIdentities(Identities);
@@ -567,11 +590,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let context_identities: HashMap<String, String> =
         match env::var("BOARD_CONTEXT_IDENTITIES_FILE") {
-            Ok(path) => {
-                let contents = std::fs::read_to_string(path)?;
-                serde_json::from_str(&contents)
-                    .map_err(|_| "invalid context identity configuration")?
-            }
+            Ok(path) => read_context_identities(FilePath::new(&path))?,
             Err(env::VarError::NotPresent) => HashMap::new(),
             Err(_) => return Err("invalid context identity path".into()),
         };
@@ -1120,6 +1139,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(handoff.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn context_identities_reject_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "loomboard-context-identities-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_context_identities(&path).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_context_identities(&path).is_ok());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
