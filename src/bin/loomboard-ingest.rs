@@ -132,11 +132,86 @@ struct Context {
     source_url: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
+struct SourceRuleConfig {
+    origin: String,
+    path_segments: Vec<String>,
+    query_keys: std::collections::HashMap<String, String>,
+}
+
+#[derive(Clone)]
 struct SourceRule {
     origin: String,
-    path_prefix: String,
-    query_keys: Vec<String>,
+    path_segments: Vec<regex::Regex>,
+    query_keys: std::collections::HashMap<String, regex::Regex>,
+}
+
+fn compile_shape(pattern: &str) -> Result<regex::Regex, &'static str> {
+    if pattern.is_empty() || pattern.len() > 256 {
+        return Err("invalid source rules");
+    }
+    regex::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
+        .size_limit(65536)
+        .dfa_size_limit(65536)
+        .build()
+        .map_err(|_| "invalid source rules")
+}
+
+fn compile_rules(config: Vec<SourceRuleConfig>) -> Result<Vec<SourceRule>, &'static str> {
+    if config.is_empty() {
+        return Err("source rules cannot be empty");
+    }
+    config
+        .into_iter()
+        .map(|rule| {
+            let url = reqwest::Url::parse(&rule.origin).map_err(|_| "invalid source rules")?;
+            if url.scheme() != "https"
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.origin().ascii_serialization() != rule.origin
+                || rule.path_segments.is_empty()
+                || rule.path_segments.len() > 20
+            {
+                return Err("invalid source rules");
+            }
+            let path_segments = rule
+                .path_segments
+                .iter()
+                .map(|p| compile_shape(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let query_keys = rule
+                .query_keys
+                .into_iter()
+                .map(|(key, pattern)| {
+                    if key.is_empty()
+                        || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        || [
+                            "token",
+                            "secret",
+                            "password",
+                            "credential",
+                            "api_key",
+                            "authorization",
+                        ]
+                        .iter()
+                        .any(|term| key.to_ascii_lowercase().contains(term))
+                    {
+                        return Err("invalid source rules");
+                    }
+                    Ok((key, compile_shape(&pattern)?))
+                })
+                .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+            Ok(SourceRule {
+                origin: rule.origin,
+                path_segments,
+                query_keys,
+            })
+        })
+        .collect()
 }
 
 fn source_rules_file(path: &Path) -> Result<Vec<SourceRule>, &'static str> {
@@ -155,36 +230,7 @@ fn source_rules_file(path: &Path) -> Result<Vec<SourceRule>, &'static str> {
     let mut input = String::new();
     file.read_to_string(&mut input)
         .map_err(|_| "cannot read source rules")?;
-    let rules: Vec<SourceRule> =
-        serde_json::from_str(&input).map_err(|_| "invalid source rules")?;
-    if rules.is_empty() {
-        return Err("source rules cannot be empty");
-    }
-    for rule in &rules {
-        let url = reqwest::Url::parse(&rule.origin).map_err(|_| "invalid source rules")?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.origin().ascii_serialization() != rule.origin
-            || !rule.path_prefix.starts_with('/')
-            || rule.path_prefix.contains("..")
-            || rule.path_prefix.contains('%')
-            || rule.path_prefix.contains('?')
-            || rule.path_prefix.contains('#')
-            || rule.query_keys.iter().any(|key| {
-                key.is_empty()
-                    || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    || credential_pattern(key)
-            })
-        {
-            return Err("invalid source rules");
-        }
-    }
-    Ok(rules)
+    compile_rules(serde_json::from_str(&input).map_err(|_| "invalid source rules")?)
 }
 
 fn credential_pattern(value: &str) -> bool {
@@ -251,39 +297,34 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
     {
         return Err("invalid_source");
     }
-    let rule = rules
-        .iter()
-        .find(|rule| {
-            url.origin().ascii_serialization() == rule.origin
-                && (url.path() == rule.path_prefix
-                    || url
-                        .path()
-                        .strip_prefix(&rule.path_prefix)
-                        .is_some_and(|rest| {
-                            rule.path_prefix.ends_with('/') || rest.starts_with('/')
-                        }))
+    let segments = url
+        .path()
+        .strip_prefix('/')
+        .ok_or("invalid_source")?
+        .split('/')
+        .map(|segment| {
+            let decoded = percent_encoding::percent_decode_str(segment)
+                .decode_utf8()
+                .map_err(|_| "invalid_source")?;
+            let normalized: String = decoded.nfkc().collect();
+            if normalized.is_empty()
+                || normalized.len() > 128
+                || normalized == "."
+                || normalized == ".."
+                || !normalized
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                || credential_pattern(&normalized)
+            {
+                return Err("invalid_source");
+            }
+            Ok(normalized)
         })
-        .ok_or("invalid_source")?;
-    for segment in url.path().split('/') {
-        let decoded = percent_encoding::percent_decode_str(segment)
-            .decode_utf8()
-            .map_err(|_| "invalid_source")?;
-        let normalized: String = decoded.nfkc().collect();
-        if normalized.len() > 128
-            || normalized == "."
-            || normalized == ".."
-            || !normalized
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            || credential_pattern(&normalized)
-        {
-            return Err("invalid_source");
-        }
-    }
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seen = std::collections::HashSet::new();
+    let mut query = Vec::new();
     for (key, value) in url.query_pairs() {
-        if !rule.query_keys.iter().any(|v| v == &*key)
-            || !seen.insert(key.to_string())
+        if !seen.insert(key.to_string())
             || value.is_empty()
             || value.len() > 128
             || !value
@@ -293,6 +334,24 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
         {
             return Err("invalid_source");
         }
+        query.push((key.to_string(), value.to_string()));
+    }
+    let matched = rules.iter().any(|rule| {
+        url.origin().ascii_serialization() == rule.origin
+            && rule.path_segments.len() == segments.len()
+            && rule
+                .path_segments
+                .iter()
+                .zip(&segments)
+                .all(|(pattern, value)| pattern.is_match(value))
+            && query.iter().all(|(key, value)| {
+                rule.query_keys
+                    .get(key)
+                    .is_some_and(|pattern| pattern.is_match(value))
+            })
+    });
+    if !matched {
+        return Err("invalid_source");
     }
     let value: String = entry.summary.nfkc().collect::<String>().to_lowercase();
     if credential_pattern(&value) {
@@ -487,11 +546,15 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_rules() -> Vec<SourceRule> {
-        vec![SourceRule {
+        compile_rules(vec![SourceRuleConfig {
             origin: "https://example.org".into(),
-            path_prefix: "/entry".into(),
-            query_keys: vec!["thread_ts".into(), "cid".into()],
-        }]
+            path_segments: vec!["entry".into(), "(?:a|C[0-9]{3})".into()],
+            query_keys: std::collections::HashMap::from([
+                ("thread_ts".into(), "[0-9]{1,16}\\.[0-9]{1,6}".into()),
+                ("cid".into(), "[A-Z][0-9]{1,8}".into()),
+            ]),
+        }])
+        .unwrap()
     }
 
     #[test]
@@ -510,7 +573,7 @@ mod tests {
             let entry = Context {
                 kind: "summary".into(),
                 summary: value.into(),
-                source_url: "https://example.org/entry".into(),
+                source_url: "https://example.org/entry/a".into(),
             };
             assert!(
                 screen(&entry, &test_rules()).is_err(),
@@ -526,13 +589,13 @@ mod tests {
         let large = Context {
             kind: "summary".into(),
             summary: "x".repeat(601),
-            source_url: "https://example.org/entry".into(),
+            source_url: "https://example.org/entry/a".into(),
         };
         assert!(screen(&large, &test_rules()).is_err());
         let safe = Context {
             kind: "decision".into(),
             summary: "Review the change".into(),
-            source_url: "https://example.org/entry".into(),
+            source_url: "https://example.org/entry/a".into(),
         };
         assert!(screen(&safe, &test_rules()).is_ok());
     }
@@ -561,6 +624,9 @@ mod tests {
         }
         for source in [
             "https://other.example/entry/a",
+            "https://example.org/entry/Alice",
+            "https://example.org/entry/a?cid=Alice",
+            "https://example.org/entry/a?thread_ts=not-a-timestamp",
             "https://example.org/entry/%40person",
             "https://example.org/entry/%2Fsecret",
             "https://example.org/entry/a?access_token=abc",
@@ -692,7 +758,7 @@ mod tests {
                 .write_context(Parameters(Context {
                     kind: "decision".into(),
                     summary: "Review the change".into(),
-                    source_url: "https://example.org/entry".into()
+                    source_url: "https://example.org/entry/a".into()
                 }))
                 .await
                 .unwrap(),
@@ -702,7 +768,7 @@ mod tests {
         assert_eq!(entry["topic"], "decision");
         assert_eq!(
             entry["content"],
-            "Review the change\nSource: https://example.org/entry"
+            "Review the change\nSource: https://example.org/entry/a"
         );
         server.abort();
     }

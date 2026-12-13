@@ -42,7 +42,16 @@ As an alternative to a webhook, a recipient can specify `ready_command` and `wak
 
 `loomboard-ingest` listens only on `127.0.0.1:8789` and exposes a separate MCP endpoint at `/mcp` with one tool, `write_context`. It accepts a short `summary`, `decision`, or `action` and an HTTPS `source_url`. Set `INGEST_TOKEN_FILE` to a private file containing a dedicated bearer token, and `INGEST_BOARD_TOKEN_FILE` to a different private file containing an existing board writer token. Both files must contain distinct unpadded base64url tokens of at least 32 characters and have mode 0600 or 0400 on Unix. Do not put these files in the repository.
 
-Set `INGEST_SOURCE_RULES_FILE` to a private JSON array of source rules. Each rule contains an exact HTTPS `origin`, a canonical `path_prefix` and an array of permitted `query_keys`. The gateway rejects missing or invalid source rules, unknown origins and query keys, unsafe decoded path components and duplicate query keys.
+Set `INGEST_SOURCE_RULES_FILE` to a private JSON array of source rules. Each rule has an exact HTTPS `origin`, a `path_segments` array of full-match regular expressions, and a `query_keys` object mapping permitted keys to full-match expressions. Each decoded, normalized path segment and query value must match its own expression. Missing or invalid rules, extra path segments, unknown or duplicate query keys, unsafe decoded values and unknown origins are rejected. For channel/message-style and page-ID-style links, replace the origins below with the exact approved HTTPS origins for your source before using these examples:
+
+```json
+[
+  {"origin":"<channel-origin>","path_segments":["archives","[A-Z0-9]{9,20}","p[0-9]{16}"],"query_keys":{"thread_ts":"[0-9]{10}[.][0-9]{6}","cid":"[A-Z0-9]{9,20}"}},
+  {"origin":"<page-origin>","path_segments":["[a-fA-F0-9]{32}"],"query_keys":{}}
+]
+```
+
+These examples are starting points, not verified vendor specifications. Review each pattern against the authorized source and expected URL forms. An overly broad expression can allow identifiers you did not intend to store.
 
 The gateway limits request bodies to 8 KiB, summaries to 600 bytes and authenticated requests to 120 per minute per process. It logs request status and write outcome without content or tokens to standard error. Preserve those logs in a private audit sink. The rate limit is in memory and resets on restart; an external proxy must separately rate-limit all requests. The gateway forwards only to the board's loopback HTTP endpoint and does not expose other board tools. Transport failures can leave a write outcome unknown.
 
