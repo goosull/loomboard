@@ -1,10 +1,10 @@
 mod view;
 
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    middleware,
-    response::Response,
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -25,6 +25,9 @@ use subtle::ConstantTimeEq;
 type Db = Arc<Mutex<Connection>>;
 type ApiError = (StatusCode, &'static str);
 type Identities = Arc<HashMap<String, String>>;
+
+#[derive(Clone, Default)]
+struct ContextIdentities(Identities);
 
 fn actor(headers: &HeaderMap, identities: &Identities) -> Result<String, ApiError> {
     let token = headers
@@ -101,10 +104,11 @@ struct Entry {
 async fn add_entry(
     State(db): State<Db>,
     Extension(identities): Extension<Identities>,
+    Extension(context_identities): Extension<ContextIdentities>,
     headers: HeaderMap,
     Json(entry): Json<Entry>,
 ) -> Result<StatusCode, ApiError> {
-    let actor = actor(&headers, &identities)?;
+    let actor = actor(&headers, &identities).or_else(|_| actor(&headers, &context_identities.0))?;
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -294,6 +298,7 @@ async fn pending(
 struct BoardMcp {
     db: Db,
     identities: Identities,
+    context_identities: ContextIdentities,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -408,6 +413,7 @@ impl BoardMcp {
         add_entry(
             State(self.db.clone()),
             Extension(self.identities.clone()),
+            Extension(self.context_identities.clone()),
             mcp_headers(&context),
             Json(entry),
         )
@@ -479,9 +485,32 @@ impl BoardMcp {
     }
 }
 
+#[cfg(test)]
 fn app(state: Db, identities: Identities) -> Router {
+    app_with_context(state, identities, ContextIdentities::default())
+}
+
+async fn context_scope(
+    State(scoped): State<ContextIdentities>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if actor(request.headers(), &scoped.0).is_ok()
+        && (request.method() != Method::POST || request.uri().path() != "/entries")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+fn app_with_context(
+    state: Db,
+    identities: Identities,
+    context_identities: ContextIdentities,
+) -> Router {
     let mcp_db = state.clone();
     let mcp_identities = identities.clone();
+    let mcp_context_identities = context_identities.clone();
     let mut mcp_config = StreamableHttpServerConfig::default().enforce_origin_validation();
     mcp_config.legacy_session_mode = false;
     mcp_config.json_response = true;
@@ -490,6 +519,7 @@ fn app(state: Db, identities: Identities) -> Router {
             Ok(BoardMcp {
                 db: mcp_db.clone(),
                 identities: mcp_identities.clone(),
+                context_identities: mcp_context_identities.clone(),
             })
         },
         Arc::new(NeverSessionManager::default()),
@@ -507,6 +537,11 @@ fn app(state: Db, identities: Identities) -> Router {
         .route("/pending/{recipient}", get(pending))
         .with_state(state)
         .layer(Extension(identities))
+        .layer(Extension(context_identities.clone()))
+        .layer(middleware::from_fn_with_state(
+            context_identities,
+            context_scope,
+        ))
         .layer(middleware::map_response(
             |mut response: Response| async move {
                 if response.status() == StatusCode::UNAUTHORIZED {
@@ -530,10 +565,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             error.column()
         )
     })?;
-    let tokens: HashSet<&String> = identities.values().collect();
+    let context_identities: HashMap<String, String> =
+        match env::var("BOARD_CONTEXT_IDENTITIES_FILE") {
+            Ok(path) => {
+                let contents = std::fs::read_to_string(path)?;
+                serde_json::from_str(&contents)
+                    .map_err(|_| "invalid context identity configuration")?
+            }
+            Err(env::VarError::NotPresent) => HashMap::new(),
+            Err(_) => return Err("invalid context identity path".into()),
+        };
+    let tokens: HashSet<&String> = identities
+        .values()
+        .chain(context_identities.values())
+        .collect();
     if identities.is_empty()
-        || identities.keys().any(|n| n.is_empty())
-        || tokens.len() != identities.len()
+        || identities
+            .keys()
+            .chain(context_identities.keys())
+            .any(|n| n.is_empty())
+        || context_identities
+            .keys()
+            .any(|n| identities.contains_key(n))
+        || tokens.len() != identities.len() + context_identities.len()
         || tokens.iter().any(|t| {
             t.len() < 32
                 || !t
@@ -563,7 +617,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    let app = app(state, Arc::new(identities));
+    let app = app_with_context(
+        state,
+        Arc::new(identities),
+        ContextIdentities(Arc::new(context_identities)),
+    );
     let listener = tokio::net::TcpListener::bind("localhost:8787").await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -1005,6 +1063,63 @@ mod tests {
         assert_eq!(data[0]["card"]["actor"], "agent-a");
         assert_eq!(data[0]["card"]["state"], "active");
         assert!(data[0].get("actor").is_none());
+    }
+
+    #[tokio::test]
+    async fn context_identity_can_write_only_context() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT)").unwrap();
+        let router = app_with_context(
+            Arc::new(Mutex::new(db)),
+            Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
+            ContextIdentities(Arc::new(HashMap::from([("writer".into(), "b".repeat(32))]))),
+        );
+        let auth = format!("Bearer {}", "b".repeat(32));
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/entries")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"topic":"decision","content":"Review the change"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let card = router.clone().oneshot(Request::builder().method("POST").uri("/cards").header("authorization", &auth).header("content-type", "application/json").body(Body::from(r#"{"state":"working","last_step":"done","next_step":"test","eta":"soon","blocker":"none","links":"none"}"#)).unwrap()).await.unwrap();
+        assert_eq!(card.status(), StatusCode::FORBIDDEN);
+        let read = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/cards")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::FORBIDDEN);
+        let handoff = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/handoffs")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"id":"one","recipient":"agent-a","content":"test"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
