@@ -46,6 +46,19 @@ fn purge_old_entries(db: &Connection) -> rusqlite::Result<usize> {
     )
 }
 
+fn migrate_entries(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let has_item: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name = 'item')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_item {
+        tx.execute("ALTER TABLE entries ADD COLUMN item TEXT", [])?;
+    }
+    tx.commit()
+}
+
 #[derive(Deserialize, Serialize)]
 struct Card {
     state: String,
@@ -67,6 +80,7 @@ struct Handoff {
 struct Entry {
     topic: String,
     content: String,
+    item: Option<String>,
 }
 
 async fn add_entry(
@@ -80,8 +94,8 @@ async fn add_entry(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     db.execute(
-        "INSERT INTO entries(actor, topic, content, created_at) VALUES (?1, ?2, ?3, unixepoch())",
-        params![actor, entry.topic, entry.content],
+        "INSERT INTO entries(actor, topic, content, item, created_at) VALUES (?1, ?2, ?3, ?4, unixepoch())",
+        params![actor, entry.topic, entry.content, entry.item],
     )
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(StatusCode::CREATED)
@@ -91,6 +105,7 @@ async fn add_entry(
 struct EntryFilter {
     actor: Option<String>,
     topic: Option<String>,
+    item: Option<String>,
     since: Option<i64>,
     until: Option<i64>,
 }
@@ -102,8 +117,8 @@ async fn entries(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let mut stmt = db.prepare("SELECT actor, topic, content, created_at FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) ORDER BY created_at DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-    let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let mut stmt = db.prepare("SELECT actor, topic, content, created_at, item FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) ORDER BY created_at DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until, filter.item], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?, "item": row.get::<_, Option<String>>(4)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?))
@@ -263,8 +278,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("identity file must contain unique nonempty identities with distinct unpadded base64url tokens of at least 32 characters".into());
     }
-    let db = Connection::open(env::var("BOARD_DB").unwrap_or_else(|_| "board.sqlite".into()))?;
+    let mut db = Connection::open(env::var("BOARD_DB").unwrap_or_else(|_| "board.sqlite".into()))?;
     db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER); CREATE TABLE IF NOT EXISTS entries(actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);")?;
+    migrate_entries(&mut db)?;
     purge_old_entries(&db)?;
     let state = Arc::new(Mutex::new(db));
     let cleanup_db = Arc::clone(&state);
@@ -295,9 +311,53 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn entries_migrate_and_filter_by_item() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER); INSERT INTO entries VALUES ('agent-a','design','legacy',unixepoch())").unwrap();
+        migrate_entries(&mut db).unwrap();
+        migrate_entries(&mut db).unwrap();
+        let router = app(
+            Arc::new(Mutex::new(db)),
+            Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/entries")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", "a".repeat(32)))
+                    .body(Body::from(
+                        r#"{"topic":"design","content":"new","item":"task-a"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/entries?item=task-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(data.as_array().unwrap().len(), 1);
+        assert_eq!(data[0]["actor"], "agent-a");
+        assert_eq!(data[0]["item"], "task-a");
+    }
+
+    #[tokio::test]
     async fn context_filters_select_actor_topic_and_time() {
-        let db = Connection::open_in_memory().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER); INSERT INTO entries VALUES ('agent-a','design','selected',unixepoch()-20), ('agent-b','design','other',unixepoch()-20), ('agent-a','review','other',unixepoch()-20), ('agent-a','design','older',unixepoch()-40)").unwrap();
+        migrate_entries(&mut db).unwrap();
         let now: i64 = db
             .query_row("SELECT unixepoch()", [], |r| r.get(0))
             .unwrap();

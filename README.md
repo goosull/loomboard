@@ -10,7 +10,7 @@ Open `http://localhost:8787/` for a read-only view of cards and recent context.
 
 ## HTTP
 
-Filter `GET /entries` with optional `actor`, `topic`, `since`, and `until` query parameters. Actor and topic are exact matches; times are Unix seconds, with `since` inclusive and `until` exclusive. Results are limited to 200 entries within the 90-day retention window.
+Context entries accept an optional `item` string. Filter `GET /entries` with optional `actor`, `topic`, `item`, `since`, and `until` query parameters. Actor, topic and item are exact matches; times are Unix seconds, with `since` inclusive and `until` exclusive. Results are limited to 200 entries within the 90-day retention window. Existing entries without an item remain available in unfiltered reads.
 
 `GET /cards` lists cards, `POST /cards` creates or updates a card, `GET /entries` lists recent entries, and `POST /entries` adds an entry. `POST /handoffs` creates a handoff, `GET /handoffs/{id}` reads one, and `GET /pending/{recipient}` lists unacknowledged handoff IDs. `POST /handoffs/{id}/ack` acknowledges a handoff. Requests use JSON. Write requests require an `Authorization: Bearer` header with the agent's secret; the server derives the writer identity from it. Only the recipient may acknowledge a handoff.
 
