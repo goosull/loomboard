@@ -1258,8 +1258,9 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES(1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
         db.execute("INSERT INTO handoffs(id,sender,recipient,content) VALUES('json-legacy','agent-a','agent-b',?1)", [r#"{"action":"Review","context_refs":[1]}"#]).unwrap();
+        let db = Arc::new(Mutex::new(db));
         let router = app(
-            Arc::new(Mutex::new(db)),
+            db.clone(),
             Arc::new(HashMap::from([
                 ("agent-a".into(), "a".repeat(32)),
                 ("agent-b".into(), "b".repeat(32)),
@@ -1334,6 +1335,24 @@ mod tests {
         assert_eq!(signal["action"], "Review");
         assert_eq!(signal["context_refs"], serde_json::json!([1]));
         assert!(signal.get("content").is_none());
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET created_at=unixepoch()-7776001 WHERE id=1",
+                [],
+            )
+            .unwrap();
+        let pinned = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/entries/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pinned.status(), StatusCode::OK);
         let cancelled = router
             .clone()
             .oneshot(
@@ -1347,6 +1366,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancelled.status(), StatusCode::NO_CONTENT);
+        let expired = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/entries/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::NOT_FOUND);
         let ack = router
             .clone()
             .oneshot(
