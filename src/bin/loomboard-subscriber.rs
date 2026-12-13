@@ -21,7 +21,32 @@ struct Config {
 #[derive(Deserialize)]
 struct Recipient {
     id: String,
-    webhook_url: String,
+    webhook_url: Option<String>,
+    ready_command: Option<Vec<String>>,
+    wake_command: Option<Vec<String>>,
+}
+
+enum Wake {
+    Webhook(Url),
+    Command {
+        ready: Vec<String>,
+        wake: Vec<String>,
+    },
+}
+
+async fn command(args: &[String]) -> Result<bool, &'static str> {
+    let mut process = tokio::process::Command::new(&args[0]);
+    process
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(10), process.status())
+        .await
+        .map_err(|_| "command timed out")?
+        .map_err(|_| "command failed")?;
+    Ok(status.success())
 }
 
 fn private_config(path: &Path) -> Result<Config, &'static str> {
@@ -73,7 +98,7 @@ async fn poll(
     db: &Connection,
     board: &Url,
     recipient: &str,
-    webhook: &Url,
+    wake: &Wake,
     clock: impl FnOnce() -> Result<i64, &'static str>,
 ) -> Result<(), &'static str> {
     let mut pending = board.clone();
@@ -96,16 +121,30 @@ async fn poll(
     let pending_json = serde_json::to_string(&ids).map_err(|_| "invalid pending response")?;
     db.execute("DELETE FROM attempts WHERE recipient = ?1 AND handoff NOT IN (SELECT value FROM json_each(?2))", params![recipient, pending_json]).map_err(|_| "cannot prune wake state")?;
     if let Some(id) = ids.first() {
+        if let Wake::Command { ready, .. } = wake {
+            if !command(ready).await? {
+                return Ok(());
+            }
+        }
         let now = clock()?;
         if reserve(db, recipient, id, now).map_err(|_| "cannot reserve wake")? {
-            client
-                .post(webhook.clone())
-                .json(&serde_json::json!({"handoff_id": id}))
-                .send()
-                .await
-                .map_err(|_| "wake request failed")?
-                .error_for_status()
-                .map_err(|_| "wake request failed")?;
+            match wake {
+                Wake::Webhook(webhook) => {
+                    client
+                        .post(webhook.clone())
+                        .json(&serde_json::json!({"handoff_id": id}))
+                        .send()
+                        .await
+                        .map_err(|_| "wake request failed")?
+                        .error_for_status()
+                        .map_err(|_| "wake request failed")?;
+                }
+                Wake::Command { wake, .. } => {
+                    if !command(wake).await? {
+                        return Err("wake command failed");
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -124,7 +163,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if recipient.id.is_empty() || !seen.insert(recipient.id.clone()) {
                 return Err("invalid recipient");
             }
-            Ok((recipient.id, trusted_url(&recipient.webhook_url)?))
+            let wake = match (
+                recipient.webhook_url,
+                recipient.ready_command,
+                recipient.wake_command,
+            ) {
+                (Some(url), None, None) => Wake::Webhook(trusted_url(&url)?),
+                (None, Some(ready), Some(wake))
+                    if !ready.is_empty()
+                        && !wake.is_empty()
+                        && !ready[0].is_empty()
+                        && !wake[0].is_empty() =>
+                {
+                    Wake::Command { ready, wake }
+                }
+                _ => return Err("invalid wake configuration"),
+            };
+            Ok((recipient.id, wake))
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
     if recipients.is_empty() {
@@ -140,8 +195,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .map_err(|_| "cannot initialize HTTP client")?;
     loop {
-        for (recipient, webhook) in &recipients {
-            if let Err(error) = poll(&client, &db, &board, recipient, webhook, || {
+        for (recipient, wake) in &recipients {
+            if let Err(error) = poll(&client, &db, &board, recipient, wake, || {
                 Ok(SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| "clock error")?
@@ -211,8 +266,38 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").unwrap();
-        let hook = base.join("/hook").unwrap();
+        let hook = Wake::Webhook(base.join("/hook").unwrap());
         let client = Client::new();
+        let busy = Wake::Command {
+            ready: vec!["/usr/bin/false".into()],
+            wake: vec!["/usr/bin/true".into()],
+        };
+        poll(&client, &db, &base, "agent-b", &busy, || Ok(100_000))
+            .await
+            .unwrap();
+        let attempts: i64 = db
+            .query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(attempts, 0);
+        let failed = Wake::Command {
+            ready: vec!["/usr/bin/true".into()],
+            wake: vec!["/usr/bin/false".into()],
+        };
+        assert!(
+            poll(&client, &db, &base, "agent-b", &failed, || Ok(100_000))
+                .await
+                .is_err()
+        );
+        assert!(!reserve(&db, "agent-b", "first", 101_000).unwrap());
+        let ready = Wake::Command {
+            ready: vec!["/usr/bin/true".into()],
+            wake: vec!["/usr/bin/true".into()],
+        };
+        poll(&client, &db, &base, "agent-b", &ready, || Ok(130_000))
+            .await
+            .unwrap();
+        db.execute("DELETE FROM attempts WHERE recipient = 'agent-b'", [])
+            .unwrap();
         assert!(poll(&client, &db, &base, "agent-a", &hook, || {
             assert!(received.load(Ordering::SeqCst));
             Ok(100_000)
