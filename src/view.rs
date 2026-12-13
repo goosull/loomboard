@@ -1,4 +1,4 @@
-use crate::{cards, entries, ApiError, Db, EntryFilter};
+use crate::{cards, entries, ApiError, Db, EntryFilter, Signal};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -151,7 +151,22 @@ pub(crate) async fn board(State(db): State<Db>) -> Result<Html<String>, ApiError
         let timing = ack
             .map(|t| format!("Acknowledged {}", age(now, Some(t))))
             .unwrap_or_else(|| "Pending · age unavailable".into());
-        handoff_html.push_str(&format!("<article class=\"handoff\"><span class=\"stamp\">{}</span><span class=\"pill\">{}</span><div class=\"entrytitle\">{} → {}</div><div class=\"meta\">{}</div><p>{}</p></article>",escape(&timing),if ack.is_some(){"Done"}else{"Pending"},escape(sender),escape(recipient),escape(id),escape(content)));
+        let display = serde_json::from_str::<Signal>(content).map_or_else(
+            |_| content.clone(),
+            |signal| {
+                format!(
+                    "{} (context: {})",
+                    signal.action,
+                    signal
+                        .context_refs
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
+        );
+        handoff_html.push_str(&format!("<article class=\"handoff\"><span class=\"stamp\">{}</span><span class=\"pill\">{}</span><div class=\"entrytitle\">{} → {}</div><div class=\"meta\">{}</div><p>{}</p></article>",escape(&timing),if ack.is_some(){"Done"}else{"Pending"},escape(sender),escape(recipient),escape(id),escape(&display)));
     }
     if handoff_html.is_empty() {
         handoff_html.push_str("<p class=\"empty\">No handoffs yet.</p>");

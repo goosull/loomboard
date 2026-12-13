@@ -111,10 +111,19 @@ struct Card {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Handoff {
     id: String,
     recipient: String,
-    content: String,
+    action: String,
+    context_refs: Vec<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Signal {
+    action: String,
+    context_refs: Vec<i64>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -178,7 +187,25 @@ async fn get_handoff(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    db.query_row("SELECT id, sender, recipient, content, acknowledged_at FROM handoffs WHERE id=?1", [id], |row| Ok(Json(serde_json::json!({"id": row.get::<_, String>(0)?, "sender": row.get::<_, String>(1)?, "recipient": row.get::<_, String>(2)?, "content": row.get::<_, String>(3)?, "acknowledged_at": row.get::<_, Option<i64>>(4)?})))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown handoff"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
+    db.query_row("SELECT id, sender, recipient, content, acknowledged_at FROM handoffs WHERE id=?1", [id], |row| {
+        let content: String = row.get(3)?;
+        let mut result = serde_json::json!({"id":row.get::<_,String>(0)?, "sender":row.get::<_,String>(1)?, "recipient":row.get::<_,String>(2)?, "acknowledged_at":row.get::<_,Option<i64>>(4)?});
+        if let Ok(signal) = serde_json::from_str::<Signal>(&content) {
+            result["action"] = signal.action.into();
+            result["context_refs"] = serde_json::json!(signal.context_refs);
+        } else { result["content"] = content.into(); }
+        Ok(Json(result))
+    }).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown handoff"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
+}
+
+async fn get_entry(
+    State(db): State<Db>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    db.query_row("SELECT id, actor, topic, content, created_at, item FROM entries WHERE id=?1 AND created_at >= unixepoch()-7776000", [id], |row| Ok(Json(serde_json::json!({"id":row.get::<_,i64>(0)?, "actor":row.get::<_,String>(1)?, "topic":row.get::<_,String>(2)?, "content":row.get::<_,String>(3)?, "created_at":row.get::<_,i64>(4)?, "item":row.get::<_,Option<String>>(5)?})))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown context entry"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
 }
 
 async fn acknowledge(
@@ -290,7 +317,33 @@ async fn handoff(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING", params![h.id, actor, h.recipient, h.content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    if h.id.is_empty()
+        || h.id.len() > 128
+        || h.action.trim().is_empty()
+        || h.action.len() > 160
+        || h.action.chars().any(char::is_control)
+        || h.context_refs.is_empty()
+        || h.context_refs.len() > 20
+        || h.context_refs.iter().any(|id| *id <= 0)
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid signal"));
+    }
+    let unique: HashSet<_> = h.context_refs.iter().collect();
+    if unique.len() != h.context_refs.len() {
+        return Err((StatusCode::BAD_REQUEST, "duplicate context references"));
+    }
+    for id in &h.context_refs {
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id=?1 AND created_at >= unixepoch()-7776000)", [id], |r| r.get(0)).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+        if !exists {
+            return Err((StatusCode::BAD_REQUEST, "unknown context reference"));
+        }
+    }
+    let content = serde_json::to_string(&Signal {
+        action: h.action,
+        context_refs: h.context_refs,
+    })
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "encoding error"))?;
+    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING", params![h.id, actor, h.recipient, content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     if changed == 0 {
         return Err((StatusCode::CONFLICT, "handoff id already exists"));
     }
@@ -330,6 +383,11 @@ struct HandoffId {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct ContextId {
+    id: i64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct CardId {
     card: String,
 }
@@ -352,6 +410,17 @@ fn mcp_write_error((status, message): ApiError) -> rmcp::ErrorData {
 
 #[tool_router(server_handler)]
 impl BoardMcp {
+    #[tool(description = "Read a context entry by ID")]
+    async fn read_context_entry(
+        &self,
+        Parameters(entry): Parameters<ContextId>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Json(value) = get_entry(State(self.db.clone()), Path(entry.id))
+            .await
+            .map_err(mcp_write_error)?;
+        serde_json::to_string(&value)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
     #[tool(description = "List pending handoff IDs for the authenticated agent")]
     async fn list_pending_handoffs(
         &self,
@@ -554,6 +623,7 @@ fn app_with_context(
         .route("/cards", get(cards).post(put_card))
         .route("/cards/{card}/claim", post(claim_card).delete(release_card))
         .route("/entries", get(entries).post(add_entry))
+        .route("/entries/{id}", get(get_entry))
         .route("/handoffs", post(handoff))
         .route("/handoffs/{id}", get(get_handoff))
         .route("/handoffs/{id}/ack", post(acknowledge))
@@ -723,7 +793,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_writes_use_request_identity_and_recipient() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
             db.clone(),
@@ -795,7 +865,15 @@ mod tests {
         .await
         .get("result")
         .is_some());
-        let handoff = serde_json::json!({"id":"one","recipient":"agent-b","content":"work"});
+        let context = call(
+            router.clone(),
+            Some("b".repeat(32)),
+            "read_context_entry",
+            serde_json::json!({"id":1}),
+        )
+        .await;
+        assert!(context.to_string().contains("context"));
+        let handoff = serde_json::json!({"id":"one","recipient":"agent-b","action":"work","context_refs":[1]});
         assert!(call(
             router.clone(),
             Some("a".repeat(32)),
@@ -1085,6 +1163,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signals_require_existing_context_and_preserve_legacy_reads() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES(1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); INSERT INTO handoffs VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
+        let router = app(
+            Arc::new(Mutex::new(db)),
+            Arc::new(HashMap::from([
+                ("agent-a".into(), "a".repeat(32)),
+                ("agent-b".into(), "b".repeat(32)),
+            ])),
+        );
+        let post = |body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri("/handoffs")
+                .header("authorization", format!("Bearer {}", "a".repeat(32)))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(post(
+                    r#"{"id":"new","recipient":"agent-b","action":"Review","context_refs":[99]}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!router
+            .clone()
+            .oneshot(post(
+                r#"{"id":"new","recipient":"agent-b","content":"work"}"#
+            ))
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(post(
+                    r#"{"id":"new","recipient":"agent-b","action":"Review","context_refs":[1]}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/handoffs/new")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let signal: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(signal["action"], "Review");
+        assert_eq!(signal["context_refs"], serde_json::json!([1]));
+        assert!(signal.get("content").is_none());
+        let legacy = router
+            .oneshot(
+                Request::builder()
+                    .uri("/handoffs/old")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let legacy: serde_json::Value =
+            serde_json::from_slice(&to_bytes(legacy.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(legacy["content"], "legacy text");
+    }
+
+    #[tokio::test]
     async fn context_identity_can_write_only_context() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT)").unwrap();
@@ -1198,7 +1358,7 @@ mod tests {
     #[tokio::test]
     async fn writer_identity_and_recipient_acknowledgement() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER)").unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let identities = Arc::new(HashMap::from([
             ("agent-a".into(), "a".repeat(32)),
@@ -1221,7 +1381,8 @@ mod tests {
                 Json(Handoff {
                     id: "one".into(),
                     recipient: "agent-b".into(),
-                    content: "work".into()
+                    action: "work".into(),
+                    context_refs: vec![1]
                 })
             )
             .await
