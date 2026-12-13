@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const RETRY_SECONDS: i64 = 30;
+const RETRY_MILLIS: i64 = 30_000;
 
 #[derive(Deserialize)]
 struct Config {
@@ -64,7 +64,7 @@ fn trusted_url(value: &str) -> Result<Url, &'static str> {
 }
 
 fn reserve(db: &Connection, recipient: &str, id: &str, now: i64) -> rusqlite::Result<bool> {
-    let changed = db.execute("INSERT INTO attempts(recipient, handoff, next_attempt) VALUES (?1, ?2, ?3) ON CONFLICT(recipient, handoff) DO UPDATE SET next_attempt = excluded.next_attempt WHERE attempts.next_attempt <= ?4", params![recipient, id, now + RETRY_SECONDS, now])?;
+    let changed = db.execute("INSERT INTO attempts(recipient, handoff, next_attempt) VALUES (?1, ?2, ?3) ON CONFLICT(recipient, handoff) DO UPDATE SET next_attempt = excluded.next_attempt WHERE attempts.next_attempt <= ?4", params![recipient, id, now + RETRY_MILLIS, now])?;
     Ok(changed == 1)
 }
 
@@ -74,7 +74,7 @@ async fn poll(
     board: &Url,
     recipient: &str,
     webhook: &Url,
-    now: i64,
+    clock: impl FnOnce() -> Result<i64, &'static str>,
 ) -> Result<(), &'static str> {
     let mut pending = board.clone();
     pending
@@ -93,7 +93,10 @@ async fn poll(
         .json()
         .await
         .map_err(|_| "invalid pending response")?;
+    let pending_json = serde_json::to_string(&ids).map_err(|_| "invalid pending response")?;
+    db.execute("DELETE FROM attempts WHERE recipient = ?1 AND handoff NOT IN (SELECT value FROM json_each(?2))", params![recipient, pending_json]).map_err(|_| "cannot prune wake state")?;
     if let Some(id) = ids.first() {
+        let now = clock()?;
         if reserve(db, recipient, id, now).map_err(|_| "cannot reserve wake")? {
             client
                 .post(webhook.clone())
@@ -137,9 +140,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .map_err(|_| "cannot initialize HTTP client")?;
     loop {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         for (recipient, webhook) in &recipients {
-            if let Err(error) = poll(&client, &db, &board, recipient, webhook, now).await {
+            if let Err(error) = poll(&client, &db, &board, recipient, webhook, || {
+                Ok(SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "clock error")?
+                    .as_millis() as i64)
+            })
+            .await
+            {
                 eprintln!("{error}");
             }
         }
@@ -156,7 +165,10 @@ mod tests {
         routing::{get, post},
         Json, Router,
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
 
     type TestState = Arc<Mutex<(Vec<String>, Vec<String>)>>;
 
@@ -166,10 +178,18 @@ mod tests {
             vec!["first".to_string(), "second".to_string()],
             Vec::<String>::new(),
         )));
+        let received = Arc::new(AtomicBool::new(false));
+        let marker = received.clone();
         let app = Router::new()
             .route(
                 "/pending/{recipient}",
-                get(|State(s): State<TestState>| async move { Json(s.lock().unwrap().0.clone()) }),
+                get(move |State(s): State<TestState>| {
+                    let marker = marker.clone();
+                    async move {
+                        marker.store(true, Ordering::SeqCst);
+                        Json(s.lock().unwrap().0.clone())
+                    }
+                }),
             )
             .route(
                 "/hook",
@@ -193,21 +213,40 @@ mod tests {
         db.execute_batch("CREATE TABLE attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").unwrap();
         let hook = base.join("/hook").unwrap();
         let client = Client::new();
-        assert!(poll(&client, &db, &base, "agent-a", &hook, 100)
-            .await
-            .is_err());
-        poll(&client, &db, &base, "agent-a", &hook, 101)
+        assert!(poll(&client, &db, &base, "agent-a", &hook, || {
+            assert!(received.load(Ordering::SeqCst));
+            Ok(100_000)
+        })
+        .await
+        .is_err());
+        poll(&client, &db, &base, "agent-a", &hook, || Ok(101_000))
             .await
             .unwrap();
         assert_eq!(state.lock().unwrap().1, ["first"]);
-        poll(&client, &db, &base, "agent-a", &hook, 130)
+        poll(&client, &db, &base, "agent-a", &hook, || Ok(130_000))
             .await
             .unwrap();
         state.lock().unwrap().0.remove(0);
-        poll(&client, &db, &base, "agent-a", &hook, 131)
+        poll(&client, &db, &base, "agent-a", &hook, || Ok(131_000))
             .await
             .unwrap();
         assert_eq!(state.lock().unwrap().1, ["first", "first", "second"]);
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM attempts WHERE handoff = 'first'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+        state.lock().unwrap().0.clear();
+        poll(&client, &db, &base, "agent-a", &hook, || Ok(132_000))
+            .await
+            .unwrap();
+        let remaining: i64 = db
+            .query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
         server.abort();
     }
 
@@ -223,11 +262,11 @@ mod tests {
         ));
         let db = Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").unwrap();
-        assert!(reserve(&db, "agent-a", "first", 100).unwrap());
+        assert!(reserve(&db, "agent-a", "first", 100_000).unwrap());
         drop(db);
         let db = Connection::open(&path).unwrap();
-        assert!(!reserve(&db, "agent-a", "first", 129).unwrap());
-        assert!(reserve(&db, "agent-a", "first", 130).unwrap());
+        assert!(!reserve(&db, "agent-a", "first", 129_000).unwrap());
+        assert!(reserve(&db, "agent-a", "first", 130_000).unwrap());
         drop(db);
         std::fs::remove_file(path).unwrap();
     }
