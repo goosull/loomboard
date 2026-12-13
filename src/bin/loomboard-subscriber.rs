@@ -35,6 +35,10 @@ enum Wake {
 }
 
 async fn command(args: &[String]) -> Result<bool, &'static str> {
+    command_with_timeout(args, Duration::from_secs(10)).await
+}
+
+async fn command_with_timeout(args: &[String], duration: Duration) -> Result<bool, &'static str> {
     let mut process = tokio::process::Command::new(&args[0]);
     process
         .args(&args[1..])
@@ -42,11 +46,27 @@ async fn command(args: &[String]) -> Result<bool, &'static str> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(10), process.status())
-        .await
-        .map_err(|_| "command timed out")?
-        .map_err(|_| "command failed")?;
-    Ok(status.success())
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process.spawn().map_err(|_| "command failed")?;
+    #[cfg(unix)]
+    let pid = child.id().ok_or("command failed")?;
+    match tokio::time::timeout(duration, child.wait()).await {
+        Ok(status) => Ok(status.map_err(|_| "command failed")?.success()),
+        Err(_) => {
+            #[cfg(unix)]
+            let group_failed = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } != 0
+                && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            #[cfg(not(unix))]
+            let group_failed = false;
+            let _ = child.kill().await;
+            if child.wait().await.is_err() || group_failed {
+                Err("command cleanup failed")
+            } else {
+                Err("command timed out")
+            }
+        }
+    }
 }
 
 fn private_config(path: &Path) -> Result<Config, &'static str> {
@@ -354,5 +374,35 @@ mod tests {
         assert!(reserve(&db, "agent-a", "first", 130_000).unwrap());
         drop(db);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_command_stops_descendants() {
+        let marker = std::env::temp_dir().join(format!(
+            "loomboard-timeout-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ready = marker.with_extension("ready");
+        let args = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "(sleep 1; touch \"$1\") & touch \"$2\"; wait".into(),
+            "runner".into(),
+            marker.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            command_with_timeout(&args, Duration::from_millis(100)).await,
+            Err("command timed out")
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(ready.exists());
+        assert!(!marker.exists());
+        std::fs::remove_file(ready).unwrap();
     }
 }
