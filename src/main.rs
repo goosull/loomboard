@@ -56,6 +56,14 @@ fn migrate_entries(db: &mut Connection) -> rusqlite::Result<()> {
     if !has_item {
         tx.execute("ALTER TABLE entries ADD COLUMN item TEXT", [])?;
     }
+    let has_id: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name = 'id' AND type = 'INTEGER' AND pk = 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_id {
+        tx.execute_batch("CREATE TABLE entries_new(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL, item TEXT); INSERT INTO entries_new(id, actor, topic, content, created_at, item) SELECT rowid, actor, topic, content, created_at, item FROM entries; DROP TABLE entries; ALTER TABLE entries_new RENAME TO entries;")?;
+    }
     tx.commit()
 }
 
@@ -122,7 +130,7 @@ async fn entries(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let mut stmt = db.prepare("SELECT actor, topic, content, created_at, item, rowid FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) AND (?6 IS NULL OR (created_at, rowid) < (?6, ?7)) ORDER BY created_at DESC, rowid DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let mut stmt = db.prepare("SELECT actor, topic, content, created_at, item, id FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) AND (?6 IS NULL OR (created_at, id) < (?6, ?7)) ORDER BY created_at DESC, id DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until, filter.item, filter.before_time, filter.before_id], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?, "item": row.get::<_, Option<String>>(4)?, "id": row.get::<_, i64>(5)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
@@ -317,9 +325,11 @@ mod tests {
 
     #[tokio::test]
     async fn context_pagination_keeps_entries_with_same_timestamp() {
-        let db = Connection::open_in_memory().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<201) INSERT INTO entries SELECT 'agent-a','design',cast(x as text),unixepoch(),'task-a' FROM n").unwrap();
-        let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        migrate_entries(&mut db).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let router = app(db.clone(), Arc::new(HashMap::new()));
         let first = router
             .clone()
             .oneshot(
@@ -336,6 +346,10 @@ mod tests {
         let rows = page.as_array().unwrap();
         assert_eq!(rows.len(), 200);
         let cursor = &rows[199];
+        db.lock()
+            .unwrap()
+            .execute_batch("DELETE FROM entries WHERE id BETWEEN 152 AND 201; VACUUM;")
+            .unwrap();
         let uri = format!(
             "/entries?item=task-a&before_time={}&before_id={}",
             cursor["created_at"], cursor["id"]
