@@ -326,7 +326,7 @@ mod tests {
     #[tokio::test]
     async fn context_pagination_keeps_entries_with_same_timestamp() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<201) INSERT INTO entries SELECT 'agent-a','design',cast(x as text),unixepoch(),'task-a' FROM n").unwrap();
+        db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100) INSERT INTO entries SELECT 'agent-a','design','expired',unixepoch()-7776001,'task-a' FROM n; WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<201) INSERT INTO entries SELECT 'agent-a','design',cast(x as text),unixepoch(),'task-a' FROM n").unwrap();
         migrate_entries(&mut db).unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(db.clone(), Arc::new(HashMap::new()));
@@ -346,10 +346,11 @@ mod tests {
         let rows = page.as_array().unwrap();
         assert_eq!(rows.len(), 200);
         let cursor = &rows[199];
-        db.lock()
-            .unwrap()
-            .execute_batch("DELETE FROM entries WHERE id BETWEEN 152 AND 201; VACUUM;")
-            .unwrap();
+        {
+            let db_guard = db.lock().unwrap();
+            assert_eq!(purge_old_entries(&db_guard).unwrap(), 100);
+            db_guard.execute_batch("VACUUM;").unwrap();
+        }
         let uri = format!(
             "/entries?item=task-a&before_time={}&before_id={}",
             cursor["created_at"], cursor["id"]
