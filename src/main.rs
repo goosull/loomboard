@@ -1,6 +1,8 @@
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
+    middleware,
+    response::Response,
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -21,7 +23,9 @@ fn actor(headers: &HeaderMap, identities: &Identities) -> Result<String, ApiErro
     let token = headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
+        .and_then(|h| h.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, token)| token.trim_start_matches(' '))
         .ok_or((StatusCode::UNAUTHORIZED, "authentication required"))?;
     identities
         .iter()
@@ -144,11 +148,18 @@ async fn cards(State(db): State<Db>) -> Result<Json<Vec<serde_json::Value>>, Api
     let mut stmt = db
         .prepare("SELECT body, updated_at, actor FROM cards ORDER BY actor")
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-    let rows = stmt.query_map([], |row| {
-        let body: String = row.get(0)?;
-        let updated_at: i64 = row.get(1)?;
-        Ok(serde_json::json!({"actor": row.get::<_, String>(2)?, "card": serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(), "updated_at": updated_at}))
-    }).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let body: String = row.get(0)?;
+            let updated_at: i64 = row.get(1)?;
+            let actor: String = row.get(2)?;
+            let mut card = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+            if let Some(object) = card.as_object_mut() {
+                object.insert("actor".into(), actor.into());
+            }
+            Ok(serde_json::json!({"card": card, "updated_at": updated_at}))
+        })
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?))
@@ -194,18 +205,51 @@ async fn pending(
     })?))
 }
 
+fn app(state: Db, identities: Identities) -> Router {
+    Router::new()
+        .route("/cards", get(cards).post(put_card))
+        .route("/entries", get(entries).post(add_entry))
+        .route("/handoffs", post(handoff))
+        .route("/handoffs/{id}", get(get_handoff))
+        .route("/handoffs/{id}/ack", post(acknowledge))
+        .route("/pending/{recipient}", get(pending))
+        .with_state(state)
+        .layer(Extension(identities))
+        .layer(middleware::map_response(
+            |mut response: Response| async move {
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    response.headers_mut().insert(
+                        header::WWW_AUTHENTICATE,
+                        header::HeaderValue::from_static("Bearer"),
+                    );
+                }
+                response
+            },
+        ))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let identities: HashMap<String, String> = serde_json::from_str(&std::fs::read_to_string(
-        env::var("BOARD_IDENTITIES_FILE")?,
-    )?)?;
+    let contents = std::fs::read_to_string(env::var("BOARD_IDENTITIES_FILE")?)?;
+    let identities: HashMap<String, String> = serde_json::from_str(&contents).map_err(|error| {
+        format!(
+            "invalid identity configuration at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
     let tokens: HashSet<&String> = identities.values().collect();
     if identities.is_empty()
         || identities.keys().any(|n| n.is_empty())
         || tokens.len() != identities.len()
-        || tokens.iter().any(|t| t.len() < 32)
+        || tokens.iter().any(|t| {
+            t.len() < 32
+                || !t
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        })
     {
-        return Err("identity file must contain unique nonempty identities with distinct tokens of at least 32 characters".into());
+        return Err("identity file must contain unique nonempty identities with distinct unpadded base64url tokens of at least 32 characters".into());
     }
     let db = Connection::open(env::var("BOARD_DB").unwrap_or_else(|_| "board.sqlite".into()))?;
     db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER); CREATE TABLE IF NOT EXISTS entries(actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);")?;
@@ -223,15 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    let app = Router::new()
-        .route("/cards", get(cards).post(put_card))
-        .route("/entries", get(entries).post(add_entry))
-        .route("/handoffs", post(handoff))
-        .route("/handoffs/{id}", get(get_handoff))
-        .route("/handoffs/{id}/ack", post(acknowledge))
-        .route("/pending/{recipient}", get(pending))
-        .with_state(state)
-        .layer(Extension(Arc::new(identities)));
+    let app = app(state, Arc::new(identities));
     let listener = tokio::net::TcpListener::bind("localhost:8787").await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -240,6 +276,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn card_routes_use_authenticated_writer_and_preserve_response_shape() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL)").unwrap();
+        let router = app(
+            Arc::new(Mutex::new(db)),
+            Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
+        );
+        let body = r#"{"actor":"agent-b","state":"active","last_step":"done","next_step":"test","eta":"soon","blocker":"none","links":"none"}"#;
+        let unauthorized = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cards")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauthorized.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cards")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("bEaReR  {}", "a".repeat(32)))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/cards")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(data[0]["card"]["actor"], "agent-a");
+        assert_eq!(data[0]["card"]["state"], "active");
+        assert!(data[0].get("actor").is_none());
+    }
 
     #[test]
     fn retention_deletes_only_entries_older_than_90_days() {
