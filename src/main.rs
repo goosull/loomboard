@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     middleware,
     response::{Html, Response},
@@ -87,12 +87,23 @@ async fn add_entry(
     Ok(StatusCode::CREATED)
 }
 
-async fn entries(State(db): State<Db>) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+#[derive(Default, Deserialize)]
+struct EntryFilter {
+    actor: Option<String>,
+    topic: Option<String>,
+    since: Option<i64>,
+    until: Option<i64>,
+}
+
+async fn entries(
+    State(db): State<Db>,
+    Query(filter): Query<EntryFilter>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let mut stmt = db.prepare("SELECT actor, topic, content, created_at FROM entries WHERE created_at >= unixepoch() - 7776000 ORDER BY created_at DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-    let rows = stmt.query_map([], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let mut stmt = db.prepare("SELECT actor, topic, content, created_at FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) ORDER BY created_at DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?))
@@ -282,6 +293,35 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn context_filters_select_actor_topic_and_time() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER); INSERT INTO entries VALUES ('agent-a','design','selected',unixepoch()-20), ('agent-b','design','other',unixepoch()-20), ('agent-a','review','other',unixepoch()-20), ('agent-a','design','older',unixepoch()-40)").unwrap();
+        let now: i64 = db
+            .query_row("SELECT unixepoch()", [], |r| r.get(0))
+            .unwrap();
+        let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/entries?actor=agent-a&topic=design&since={}&until={}",
+                        now - 30,
+                        now
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(data.as_array().unwrap().len(), 1);
+        assert_eq!(data[0]["content"], "selected");
+    }
 
     #[tokio::test]
     async fn card_routes_use_authenticated_writer_and_preserve_response_shape() {
