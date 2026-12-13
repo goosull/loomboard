@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
+use unicode_normalization::UnicodeNormalization;
 
 const BOARD_URL: &str = "http://localhost:8787/entries";
 const MAX_REQUEST: usize = 8192;
@@ -60,6 +61,7 @@ struct Gateway {
     token: Arc<String>,
     board_token: Arc<String>,
     board_url: String,
+    source_rules: Arc<Vec<SourceRule>>,
     client: reqwest::Client,
     rate: Arc<Mutex<(Instant, u32)>>,
 }
@@ -130,7 +132,107 @@ struct Context {
     source_url: String,
 }
 
-fn screen(entry: &Context) -> Result<reqwest::Url, &'static str> {
+#[derive(Clone, Deserialize)]
+struct SourceRule {
+    origin: String,
+    path_prefix: String,
+    query_keys: Vec<String>,
+}
+
+fn source_rules_file(path: &Path) -> Result<Vec<SourceRule>, &'static str> {
+    let mut file = std::fs::File::open(path).map_err(|_| "cannot open source rules")?;
+    let metadata = file.metadata().map_err(|_| "cannot inspect source rules")?;
+    if !metadata.is_file() || metadata.len() > 65536 {
+        return Err("invalid source rules");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("source rules must be private");
+        }
+    }
+    let mut input = String::new();
+    file.read_to_string(&mut input)
+        .map_err(|_| "cannot read source rules")?;
+    let rules: Vec<SourceRule> =
+        serde_json::from_str(&input).map_err(|_| "invalid source rules")?;
+    if rules.is_empty() {
+        return Err("source rules cannot be empty");
+    }
+    for rule in &rules {
+        let url = reqwest::Url::parse(&rule.origin).map_err(|_| "invalid source rules")?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.origin().ascii_serialization() != rule.origin
+            || !rule.path_prefix.starts_with('/')
+            || rule.path_prefix.contains("..")
+            || rule.path_prefix.contains('%')
+            || rule.path_prefix.contains('?')
+            || rule.path_prefix.contains('#')
+            || rule.query_keys.iter().any(|key| {
+                key.is_empty()
+                    || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    || credential_pattern(key)
+            })
+        {
+            return Err("invalid source rules");
+        }
+    }
+    Ok(rules)
+}
+
+fn credential_pattern(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    if [
+        "-----begin",
+        "private key",
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "password=",
+        "password:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "token=",
+        "token:",
+        "bearer ",
+    ]
+    .iter()
+    .any(|v| lower.contains(v))
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|part| {
+            ["sk-", "xoxb-", "xoxp-", "ghp_", "github_pat_", "akia"]
+                .iter()
+                .any(|prefix| part.starts_with(prefix) && part.len() >= prefix.len() + 12)
+        })
+}
+
+fn iso_date(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'static str> {
     if !matches!(entry.kind.as_str(), "summary" | "decision" | "action")
         || entry.summary.trim().is_empty()
         || entry.summary.len() > 600
@@ -138,42 +240,62 @@ fn screen(entry: &Context) -> Result<reqwest::Url, &'static str> {
     {
         return Err("invalid_entry");
     }
+    if entry.source_url.to_lowercase().contains("%2e") {
+        return Err("invalid_source");
+    }
     let url = reqwest::Url::parse(&entry.source_url).map_err(|_| "invalid_source")?;
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.query().is_some()
         || url.fragment().is_some()
     {
         return Err("invalid_source");
     }
-    let value = entry.summary.to_lowercase();
-    if [
-        "password",
-        "passphrase",
-        "secret",
-        "api_key",
-        "api key",
-        "access key",
-        "token",
-        "bearer ",
-        "private key",
-        "-----begin",
-        "postgres://",
-        "postgresql://",
-        "mysql://",
-        "mongodb://",
-        "mongodb+srv://",
-        "redis://",
-        "xoxb-",
-        "xoxp-",
-        "ghp_",
-        "github_pat_",
-        "sk-",
-    ]
-    .iter()
-    .any(|term| value.contains(term))
-    {
+    let rule = rules
+        .iter()
+        .find(|rule| {
+            url.origin().ascii_serialization() == rule.origin
+                && (url.path() == rule.path_prefix
+                    || url
+                        .path()
+                        .strip_prefix(&rule.path_prefix)
+                        .is_some_and(|rest| {
+                            rule.path_prefix.ends_with('/') || rest.starts_with('/')
+                        }))
+        })
+        .ok_or("invalid_source")?;
+    for segment in url.path().split('/') {
+        let decoded = percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .map_err(|_| "invalid_source")?;
+        let normalized: String = decoded.nfkc().collect();
+        if normalized.len() > 128
+            || normalized == "."
+            || normalized == ".."
+            || !normalized
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || credential_pattern(&normalized)
+        {
+            return Err("invalid_source");
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in url.query_pairs() {
+        if !rule.query_keys.iter().any(|v| v == &*key)
+            || !seen.insert(key.to_string())
+            || value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+            || credential_pattern(&value)
+        {
+            return Err("invalid_source");
+        }
+    }
+    let value: String = entry.summary.nfkc().collect::<String>().to_lowercase();
+    if credential_pattern(&value) {
         return Err("credential_pattern");
     }
     if value.contains('@')
@@ -188,9 +310,20 @@ fn screen(entry: &Context) -> Result<reqwest::Url, &'static str> {
     {
         return Err("personal_identifier");
     }
+    let date_filtered = value
+        .split_whitespace()
+        .map(|word| {
+            if iso_date(word.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'))) {
+                "date"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut digits = 0;
-    for ch in value.chars() {
-        if ch.is_ascii_digit() {
+    for ch in date_filtered.chars() {
+        if ch.is_numeric() {
             digits += 1;
         } else if !matches!(ch, ' ' | '-' | '.' | '(' | ')' | '+') {
             digits = 0;
@@ -199,15 +332,29 @@ fn screen(entry: &Context) -> Result<reqwest::Url, &'static str> {
             return Err("personal_identifier");
         }
     }
-    if entry
-        .summary
-        .chars()
-        .any(|ch| matches!(ch, '\n' | '\r' | '"' | '“' | '”' | '「' | '」' | '>'))
-    {
+    if value.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{2028}'
+                    | '\u{2029}'
+                    | '"'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '«'
+                    | '»'
+                    | '‹'
+                    | '›'
+                    | '「'
+                    | '」'
+                    | '>'
+            )
+    }) {
         return Err("verbatim_pattern");
     }
-    if entry
-        .summary
+    if value
         .split(|c: char| {
             !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '=' || c == '/')
         })
@@ -242,7 +389,7 @@ impl Ingest {
         &self,
         Parameters(entry): Parameters<Context>,
     ) -> Result<String, rmcp::ErrorData> {
-        let url = screen(&entry).map_err(|reason| {
+        let url = screen(&entry, &self.gateway.source_rules).map_err(|reason| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -313,6 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if bool::from(token.as_bytes().ct_eq(board_token.as_bytes())) {
         return Err("tokens must be distinct".into());
     }
+    let source_rules = source_rules_file(Path::new(&env::var("INGEST_SOURCE_RULES_FILE")?))?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -323,6 +471,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: Arc::new(token),
         board_token: Arc::new(board_token),
         board_url: BOARD_URL.into(),
+        source_rules: Arc::new(source_rules),
         client,
         rate: Arc::new(Mutex::new((Instant::now(), 0))),
     };
@@ -337,11 +486,19 @@ mod tests {
     use axum::{body::to_bytes, http::Request};
     use tower::ServiceExt;
 
+    fn test_rules() -> Vec<SourceRule> {
+        vec![SourceRule {
+            origin: "https://example.org".into(),
+            path_prefix: "/entry".into(),
+            query_keys: vec!["thread_ts".into(), "cid".into()],
+        }]
+    }
+
     #[test]
     fn screen_rejects_sensitive_patterns_and_missing_sources() {
         for value in [
             "password=example",
-            "sk-example",
+            "sk-abcdefghijklmnop1234",
             "-----BEGIN PRIVATE KEY-----",
             "postgres://example",
             "person@example.org",
@@ -355,26 +512,62 @@ mod tests {
                 summary: value.into(),
                 source_url: "https://example.org/entry".into(),
             };
-            assert!(screen(&entry).is_err(), "synthetic example was accepted");
+            assert!(
+                screen(&entry, &test_rules()).is_err(),
+                "synthetic example was accepted"
+            );
         }
         let missing = Context {
             kind: "summary".into(),
             summary: "Review the change".into(),
             source_url: "".into(),
         };
-        assert!(screen(&missing).is_err());
+        assert!(screen(&missing, &test_rules()).is_err());
         let large = Context {
             kind: "summary".into(),
             summary: "x".repeat(601),
             source_url: "https://example.org/entry".into(),
         };
-        assert!(screen(&large).is_err());
+        assert!(screen(&large, &test_rules()).is_err());
         let safe = Context {
             kind: "decision".into(),
             summary: "Review the change".into(),
             source_url: "https://example.org/entry".into(),
         };
-        assert!(screen(&safe).is_ok());
+        assert!(screen(&safe, &test_rules()).is_ok());
+    }
+
+    #[test]
+    fn screen_checks_normalized_text_and_source_rules() {
+        let make = |summary: &str, source: &str| Context {
+            kind: "summary".into(),
+            summary: summary.into(),
+            source_url: source.into(),
+        };
+        assert!(screen(
+            &make(
+                "Review task-ready on 2026-12-14",
+                "https://example.org/entry/a?thread_ts=12345.67&cid=C123"
+            ),
+            &test_rules()
+        )
+        .is_ok());
+        for value in [
+            "\u{ff50}assword=example",
+            "Call \u{0661}\u{0662}\u{0663}\u{0664}\u{0665}\u{0666}\u{0667}",
+            "Copy\u{2028}the text",
+        ] {
+            assert!(screen(&make(value, "https://example.org/entry/a"), &test_rules()).is_err());
+        }
+        for source in [
+            "https://other.example/entry/a",
+            "https://example.org/entry/%40person",
+            "https://example.org/entry/%2Fsecret",
+            "https://example.org/entry/a?access_token=abc",
+            "https://example.org/entry/a?cid=one&cid=two",
+        ] {
+            assert!(screen(&make("Review the change", source), &test_rules()).is_err());
+        }
     }
 
     #[tokio::test]
@@ -383,6 +576,7 @@ mod tests {
             token: Arc::new("a".repeat(32)),
             board_token: Arc::new("b".repeat(32)),
             board_url: BOARD_URL.into(),
+            source_rules: Arc::new(test_rules()),
             client: reqwest::Client::new(),
             rate: Arc::new(Mutex::new((Instant::now(), 0))),
         };
@@ -416,6 +610,7 @@ mod tests {
             token: Arc::new("a".repeat(32)),
             board_token: Arc::new("b".repeat(32)),
             board_url: BOARD_URL.into(),
+            source_rules: Arc::new(test_rules()),
             client: reqwest::Client::new(),
             rate: Arc::new(Mutex::new((Instant::now(), MAX_PER_MINUTE))),
         };
@@ -484,6 +679,7 @@ mod tests {
             token: Arc::new("a".repeat(32)),
             board_token: Arc::new("b".repeat(32)),
             board_url: BOARD_URL.into(),
+            source_rules: Arc::new(test_rules()),
             client: reqwest::Client::builder()
                 .proxy(reqwest::Proxy::http(format!("http://{address}")).unwrap())
                 .build()
