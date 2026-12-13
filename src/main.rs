@@ -1,8 +1,10 @@
+mod view;
+
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     middleware,
-    response::{Html, Response},
+    response::Response,
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -495,7 +497,7 @@ fn app(state: Db, identities: Identities) -> Router {
     );
     Router::new()
         .nest_service("/mcp", mcp)
-        .route("/", get(|| async { Html(include_str!("index.html")) }))
+        .route("/", get(view::board))
         .route("/cards", get(cards).post(put_card))
         .route("/cards/{card}/claim", post(claim_card).delete(release_card))
         .route("/entries", get(entries).post(add_entry))
@@ -944,7 +946,7 @@ mod tests {
     #[tokio::test]
     async fn card_routes_use_authenticated_writer_and_preserve_response_shape() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER)").unwrap();
         let router = app(
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
@@ -1003,6 +1005,30 @@ mod tests {
         assert_eq!(data[0]["card"]["actor"], "agent-a");
         assert_eq!(data[0]["card"]["state"], "active");
         assert!(data[0].get("actor").is_none());
+    }
+
+    #[tokio::test]
+    async fn board_view_renders_and_escapes_content() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); INSERT INTO cards VALUES ('agent-a', '{\"state\":\"working\",\"last_step\":\"<script>alert(1)</script>\",\"next_step\":\"next\",\"blocker\":\"none\",\"links\":\"javascript:alert(1)\"}', unixepoch()); INSERT INTO handoffs VALUES ('one','agent-a','agent-b','<unsafe>',NULL)").unwrap();
+        let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        let response = router
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(body.contains("&lt;unsafe&gt;"));
+        assert!(!body.contains("<script>"));
+        assert!(!body.contains("href=\"javascript:"));
+        assert!(body.contains("Pending handoffs"));
     }
 
     #[test]
