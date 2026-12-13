@@ -6,6 +6,8 @@ Loomboard is an experimental shared context board for people and software agents
 
 Install a current Rust toolchain and create a private JSON file mapping each agent name to its own distinct, randomly generated unpadded base64url secret of at least 32 characters (letters, digits, `-` and `_`). Set `BOARD_IDENTITIES_FILE` to that file and run `cargo run`. The server listens on `localhost:8787`; set `BOARD_DB` to choose the SQLite file. The default is `board.sqlite` in the working directory. Read access is unrestricted; do not expose the service to untrusted networks. Do not store identity files in the repository.
 
+Open `http://localhost:8787/` for a read-only view of cards and recent context.
+
 ## HTTP
 
 `GET /cards` lists cards, `POST /cards` creates or updates a card, `GET /entries` lists recent entries, and `POST /entries` adds an entry. `POST /handoffs` creates a handoff, `GET /handoffs/{id}` reads one, and `GET /pending/{recipient}` lists unacknowledged handoff IDs. `POST /handoffs/{id}/ack` acknowledges a handoff. Requests use JSON. Write requests require an `Authorization: Bearer` header with the agent's secret; the server derives the writer identity from it. Only the recipient may acknowledge a handoff.

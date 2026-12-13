@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Loomboard</title>
+<style>body{font:16px system-ui;max-width:70rem;margin:2rem auto;padding:0 1rem;color:#182027}article{border:1px solid #ddd;border-radius:.5rem;padding:1rem;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#555}</style></head>
+<body><h1>Loomboard</h1><p id="status">Loading…</p><h2>Cards</h2><div id="cards"></div><h2>Recent context</h2><div id="entries"></div>
+<script>
+async function render() {
+  try {
+    const [cards, entries] = await Promise.all(['/cards','/entries'].map(async path => { const r = await fetch(path); if (!r.ok) throw Error(); return r.json(); }));
+    for (const [id, items] of [['cards',cards],['entries',entries]]) {
+      const root = document.getElementById(id); root.replaceChildren();
+      for (const item of items) { const article = document.createElement('article'); const text = document.createElement('pre'); text.textContent = JSON.stringify(item, null, 2); article.append(text); root.append(article); }
+    }
+    document.getElementById('status').textContent = 'Read-only view';
+  } catch { document.getElementById('status').textContent = 'Unable to load the board.'; }
+}
+render();
+</script></body></html>

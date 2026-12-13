@@ -2,7 +2,7 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     middleware,
-    response::Response,
+    response::{Html, Response},
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -207,6 +207,7 @@ async fn pending(
 
 fn app(state: Db, identities: Identities) -> Router {
     Router::new()
+        .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/cards", get(cards).post(put_card))
         .route("/entries", get(entries).post(add_entry))
         .route("/handoffs", post(handoff))
@@ -290,6 +291,16 @@ mod tests {
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
         );
+        let page = router
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(page.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
         let body = r#"{"actor":"agent-b","state":"active","last_step":"done","next_step":"test","eta":"soon","blocker":"none","links":"none"}"#;
         let unauthorized = router
             .clone()
