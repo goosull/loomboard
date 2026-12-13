@@ -130,6 +130,98 @@ struct Context {
     source_url: String,
 }
 
+fn screen(entry: &Context) -> Result<reqwest::Url, &'static str> {
+    if !matches!(entry.kind.as_str(), "summary" | "decision" | "action")
+        || entry.summary.trim().is_empty()
+        || entry.summary.len() > 600
+        || entry.source_url.len() > 2048
+    {
+        return Err("invalid_entry");
+    }
+    let url = reqwest::Url::parse(&entry.source_url).map_err(|_| "invalid_source")?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("invalid_source");
+    }
+    let value = entry.summary.to_lowercase();
+    if [
+        "password",
+        "passphrase",
+        "secret",
+        "api_key",
+        "api key",
+        "access key",
+        "token",
+        "bearer ",
+        "private key",
+        "-----begin",
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "xoxb-",
+        "xoxp-",
+        "ghp_",
+        "github_pat_",
+        "sk-",
+    ]
+    .iter()
+    .any(|term| value.contains(term))
+    {
+        return Err("credential_pattern");
+    }
+    if value.contains('@')
+        || [
+            "social security",
+            "passport number",
+            "home address",
+            "date of birth",
+        ]
+        .iter()
+        .any(|term| value.contains(term))
+    {
+        return Err("personal_identifier");
+    }
+    let mut digits = 0;
+    for ch in value.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if !matches!(ch, ' ' | '-' | '.' | '(' | ')' | '+') {
+            digits = 0;
+        }
+        if digits >= 7 {
+            return Err("personal_identifier");
+        }
+    }
+    if entry
+        .summary
+        .chars()
+        .any(|ch| matches!(ch, '\n' | '\r' | '"' | '“' | '”' | '「' | '」' | '>'))
+    {
+        return Err("verbatim_pattern");
+    }
+    if entry
+        .summary
+        .split(|c: char| {
+            !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '=' || c == '/')
+        })
+        .any(|part| {
+            part.len() >= 32
+                && part.chars().any(|c| c.is_ascii_digit())
+                && part.chars().any(|c| c.is_ascii_alphabetic())
+        })
+    {
+        return Err("opaque_value");
+    }
+    Ok(url)
+}
+
 #[derive(Serialize)]
 struct BoardEntry {
     topic: String,
@@ -150,21 +242,13 @@ impl Ingest {
         &self,
         Parameters(entry): Parameters<Context>,
     ) -> Result<String, rmcp::ErrorData> {
-        if !matches!(entry.kind.as_str(), "summary" | "decision" | "action")
-            || entry.summary.is_empty()
-            || entry.summary.len() > 1500
-            || entry.source_url.len() > 2048
-        {
-            return Err(rmcp::ErrorData::invalid_params("invalid entry", None));
-        }
-        let url = reqwest::Url::parse(&entry.source_url)
-            .map_err(|_| rmcp::ErrorData::invalid_params("invalid source URL", None))?;
-        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-            return Err(rmcp::ErrorData::invalid_params(
-                "source URL must be HTTPS",
-                None,
-            ));
-        }
+        let url = screen(&entry).map_err(|reason| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            eprintln!("{now} context_write rejected={reason}");
+            rmcp::ErrorData::invalid_params("entry rejected by screen", None)
+        })?;
         let payload = BoardEntry {
             topic: entry.kind,
             content: format!("{}\nSource: {}", entry.summary, url),
@@ -252,6 +336,46 @@ mod tests {
     use super::*;
     use axum::{body::to_bytes, http::Request};
     use tower::ServiceExt;
+
+    #[test]
+    fn screen_rejects_sensitive_patterns_and_missing_sources() {
+        for value in [
+            "password=example",
+            "sk-example",
+            "-----BEGIN PRIVATE KEY-----",
+            "postgres://example",
+            "person@example.org",
+            "+1 (555) 123-4567",
+            "passport number: example",
+            "A long quote: \"quoted source text\"",
+            "c3ludGhldGljLXNlY3JldC0xMjM0NTY3OA==",
+        ] {
+            let entry = Context {
+                kind: "summary".into(),
+                summary: value.into(),
+                source_url: "https://example.org/entry".into(),
+            };
+            assert!(screen(&entry).is_err(), "synthetic example was accepted");
+        }
+        let missing = Context {
+            kind: "summary".into(),
+            summary: "Review the change".into(),
+            source_url: "".into(),
+        };
+        assert!(screen(&missing).is_err());
+        let large = Context {
+            kind: "summary".into(),
+            summary: "x".repeat(601),
+            source_url: "https://example.org/entry".into(),
+        };
+        assert!(screen(&large).is_err());
+        let safe = Context {
+            kind: "decision".into(),
+            summary: "Review the change".into(),
+            source_url: "https://example.org/entry".into(),
+        };
+        assert!(screen(&safe).is_ok());
+    }
 
     #[tokio::test]
     async fn gateway_requires_token_and_only_lists_write_context() {
