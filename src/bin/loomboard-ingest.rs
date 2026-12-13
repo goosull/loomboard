@@ -24,6 +24,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+const BOARD_URL: &str = "http://localhost:8787/entries";
 const MAX_REQUEST: usize = 8192;
 const MAX_PER_MINUTE: u32 = 120;
 
@@ -237,7 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gateway = Gateway {
         token: Arc::new(token),
         board_token: Arc::new(board_token),
-        board_url: "http://127.0.0.1:8787/entries".into(),
+        board_url: BOARD_URL.into(),
         client,
         rate: Arc::new(Mutex::new((Instant::now(), 0))),
     };
@@ -257,7 +258,7 @@ mod tests {
         let gateway = Gateway {
             token: Arc::new("a".repeat(32)),
             board_token: Arc::new("b".repeat(32)),
-            board_url: "http://127.0.0.1:8787/entries".into(),
+            board_url: BOARD_URL.into(),
             client: reqwest::Client::new(),
             rate: Arc::new(Mutex::new((Instant::now(), 0))),
         };
@@ -290,7 +291,7 @@ mod tests {
         let exhausted = Gateway {
             token: Arc::new("a".repeat(32)),
             board_token: Arc::new("b".repeat(32)),
-            board_url: "http://127.0.0.1:8787/entries".into(),
+            board_url: BOARD_URL.into(),
             client: reqwest::Client::new(),
             rate: Arc::new(Mutex::new((Instant::now(), MAX_PER_MINUTE))),
         };
@@ -358,8 +359,11 @@ mod tests {
         let gateway = Gateway {
             token: Arc::new("a".repeat(32)),
             board_token: Arc::new("b".repeat(32)),
-            board_url: format!("http://{address}/entries"),
-            client: reqwest::Client::new(),
+            board_url: BOARD_URL.into(),
+            client: reqwest::Client::builder()
+                .proxy(reqwest::Proxy::http(format!("http://{address}")).unwrap())
+                .build()
+                .unwrap(),
             rate: Arc::new(Mutex::new((Instant::now(), 0))),
         };
         let ingest = Ingest { gateway };
