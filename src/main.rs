@@ -1,18 +1,39 @@
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     env,
     sync::{Arc, Mutex},
 };
+use subtle::ConstantTimeEq;
 
 type Db = Arc<Mutex<Connection>>;
 type ApiError = (StatusCode, &'static str);
+type Identities = Arc<HashMap<String, String>>;
+
+fn actor(headers: &HeaderMap, identities: &Identities) -> Result<String, ApiError> {
+    let token = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .ok_or((StatusCode::UNAUTHORIZED, "authentication required"))?;
+    identities
+        .iter()
+        .find_map(|(name, expected)| {
+            if bool::from(expected.as_bytes().ct_eq(token.as_bytes())) {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
+        .ok_or((StatusCode::UNAUTHORIZED, "authentication required"))
+}
 
 fn purge_old_entries(db: &Connection) -> rusqlite::Result<usize> {
     db.execute(
@@ -23,7 +44,6 @@ fn purge_old_entries(db: &Connection) -> rusqlite::Result<usize> {
 
 #[derive(Deserialize, Serialize)]
 struct Card {
-    actor: String,
     state: String,
     last_step: String,
     next_step: String,
@@ -35,25 +55,29 @@ struct Card {
 #[derive(Deserialize)]
 struct Handoff {
     id: String,
-    sender: String,
     recipient: String,
     content: String,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Entry {
-    actor: String,
     topic: String,
     content: String,
 }
 
-async fn add_entry(State(db): State<Db>, Json(entry): Json<Entry>) -> Result<StatusCode, ApiError> {
+async fn add_entry(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Json(entry): Json<Entry>,
+) -> Result<StatusCode, ApiError> {
+    let actor = actor(&headers, &identities)?;
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     db.execute(
         "INSERT INTO entries(actor, topic, content, created_at) VALUES (?1, ?2, ?3, unixepoch())",
-        params![entry.actor, entry.topic, entry.content],
+        params![actor, entry.topic, entry.content],
     )
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(StatusCode::CREATED)
@@ -80,24 +104,36 @@ async fn get_handoff(
     db.query_row("SELECT id, sender, recipient, content, acknowledged_at FROM handoffs WHERE id=?1", [id], |row| Ok(Json(serde_json::json!({"id": row.get::<_, String>(0)?, "sender": row.get::<_, String>(1)?, "recipient": row.get::<_, String>(2)?, "content": row.get::<_, String>(3)?, "acknowledged_at": row.get::<_, Option<i64>>(4)?})))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown handoff"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
 }
 
-async fn acknowledge(State(db): State<Db>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+async fn acknowledge(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let actor = actor(&headers, &identities)?;
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let n = db.execute("UPDATE handoffs SET acknowledged_at=COALESCE(acknowledged_at, unixepoch()) WHERE id=?1", [id]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let n = db.execute("UPDATE handoffs SET acknowledged_at=COALESCE(acknowledged_at, unixepoch()) WHERE id=?1 AND recipient=?2", params![id, actor]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     if n == 0 {
         return Err((StatusCode::NOT_FOUND, "unknown handoff"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn put_card(State(db): State<Db>, Json(card): Json<Card>) -> Result<StatusCode, ApiError> {
+async fn put_card(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Json(card): Json<Card>,
+) -> Result<StatusCode, ApiError> {
+    let actor = actor(&headers, &identities)?;
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let body =
         serde_json::to_string(&card).map_err(|_| (StatusCode::BAD_REQUEST, "invalid card"))?;
-    db.execute("INSERT INTO cards(actor, body, updated_at) VALUES (?1, ?2, unixepoch()) ON CONFLICT(actor) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at", params![card.actor, body]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    db.execute("INSERT INTO cards(actor, body, updated_at) VALUES (?1, ?2, unixepoch()) ON CONFLICT(actor) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at", params![actor, body]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -106,23 +142,32 @@ async fn cards(State(db): State<Db>) -> Result<Json<Vec<serde_json::Value>>, Api
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let mut stmt = db
-        .prepare("SELECT body, updated_at FROM cards ORDER BY actor")
+        .prepare("SELECT body, updated_at, actor FROM cards ORDER BY actor")
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     let rows = stmt.query_map([], |row| {
         let body: String = row.get(0)?;
         let updated_at: i64 = row.get(1)?;
-        Ok(serde_json::json!({"card": serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(), "updated_at": updated_at}))
+        Ok(serde_json::json!({"actor": row.get::<_, String>(2)?, "card": serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(), "updated_at": updated_at}))
     }).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?))
 }
 
-async fn handoff(State(db): State<Db>, Json(h): Json<Handoff>) -> Result<StatusCode, ApiError> {
+async fn handoff(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Json(h): Json<Handoff>,
+) -> Result<StatusCode, ApiError> {
+    let actor = actor(&headers, &identities)?;
+    if !identities.contains_key(&h.recipient) {
+        return Err((StatusCode::BAD_REQUEST, "unknown recipient"));
+    }
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING", params![h.id, h.sender, h.recipient, h.content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING", params![h.id, actor, h.recipient, h.content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     if changed == 0 {
         return Err((StatusCode::CONFLICT, "handoff id already exists"));
     }
@@ -151,6 +196,17 @@ async fn pending(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let identities: HashMap<String, String> = serde_json::from_str(&std::fs::read_to_string(
+        env::var("BOARD_IDENTITIES_FILE")?,
+    )?)?;
+    let tokens: HashSet<&String> = identities.values().collect();
+    if identities.is_empty()
+        || identities.keys().any(|n| n.is_empty())
+        || tokens.len() != identities.len()
+        || tokens.iter().any(|t| t.len() < 32)
+    {
+        return Err("identity file must contain unique nonempty identities with distinct tokens of at least 32 characters".into());
+    }
     let db = Connection::open(env::var("BOARD_DB").unwrap_or_else(|_| "board.sqlite".into()))?;
     db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER); CREATE TABLE IF NOT EXISTS entries(actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);")?;
     purge_old_entries(&db)?;
@@ -174,7 +230,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/handoffs/{id}", get(get_handoff))
         .route("/handoffs/{id}/ack", post(acknowledge))
         .route("/pending/{recipient}", get(pending))
-        .with_state(state);
+        .with_state(state)
+        .layer(Extension(Arc::new(identities)));
     let listener = tokio::net::TcpListener::bind("localhost:8787").await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -194,6 +251,69 @@ mod tests {
                 .get::<_, i64>(0))
                 .unwrap(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_identity_and_recipient_acknowledgement() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER)").unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let identities = Arc::new(HashMap::from([
+            ("agent-a".into(), "a".repeat(32)),
+            ("agent-b".into(), "b".repeat(32)),
+        ]));
+        assert_eq!(
+            actor(&HeaderMap::new(), &identities).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", "a".repeat(32)).parse().unwrap(),
+        );
+        assert_eq!(
+            handoff(
+                State(db.clone()),
+                Extension(identities.clone()),
+                headers.clone(),
+                Json(Handoff {
+                    id: "one".into(),
+                    recipient: "agent-b".into(),
+                    content: "work".into()
+                })
+            )
+            .await
+            .unwrap(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            acknowledge(
+                State(db.clone()),
+                Extension(identities.clone()),
+                headers,
+                Path("one".into())
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let mut recipient = HeaderMap::new();
+        recipient.insert(
+            "authorization",
+            format!("Bearer {}", "b".repeat(32)).parse().unwrap(),
+        );
+        assert_eq!(
+            acknowledge(
+                State(db),
+                Extension(identities),
+                recipient,
+                Path("one".into())
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
         );
     }
 }
