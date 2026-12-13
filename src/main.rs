@@ -6,6 +6,11 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
+use rmcp::transport::{
+    streamable_http_server::session::never::NeverSessionManager, StreamableHttpServerConfig,
+    StreamableHttpService,
+};
+use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -109,7 +114,7 @@ async fn add_entry(
     Ok(StatusCode::CREATED)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, schemars::JsonSchema)]
 struct EntryFilter {
     actor: Option<String>,
     topic: Option<String>,
@@ -244,8 +249,55 @@ async fn pending(
     })?))
 }
 
+#[derive(Clone)]
+struct BoardMcp {
+    db: Db,
+}
+
+#[tool_router(server_handler)]
+impl BoardMcp {
+    #[tool(description = "Read current board cards")]
+    async fn read_cards(&self) -> Result<String, rmcp::ErrorData> {
+        let Json(result) = cards(State(self.db.clone()))
+            .await
+            .map_err(|_| rmcp::ErrorData::internal_error("board read failed", None))?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
+
+    #[tool(
+        description = "Read context entries, optionally filtered by actor, topic, item and time"
+    )]
+    async fn read_context(
+        &self,
+        Parameters(filter): Parameters<EntryFilter>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Json(result) = entries(State(self.db.clone()), Query(filter))
+            .await
+            .map_err(|(status, message)| {
+                if status == StatusCode::BAD_REQUEST {
+                    rmcp::ErrorData::invalid_params(message, None)
+                } else {
+                    rmcp::ErrorData::internal_error("board read failed", None)
+                }
+            })?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
+}
+
 fn app(state: Db, identities: Identities) -> Router {
+    let mcp_db = state.clone();
+    let mut mcp_config = StreamableHttpServerConfig::default();
+    mcp_config.legacy_session_mode = false;
+    mcp_config.json_response = true;
+    let mcp = StreamableHttpService::new(
+        move || Ok(BoardMcp { db: mcp_db.clone() }),
+        Arc::new(NeverSessionManager::default()),
+        mcp_config,
+    );
     Router::new()
+        .nest_service("/mcp", mcp)
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/cards", get(cards).post(put_card))
         .route("/entries", get(entries).post(add_entry))
@@ -322,6 +374,42 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn mcp_exposes_board_read_tools() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE cards(actor TEXT, body TEXT, updated_at INTEGER); INSERT INTO cards VALUES ('agent-a','{}',1); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','design','example',unixepoch(),'task-a')").unwrap();
+        let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        let init = router.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "localhost").header("content-type", "application/json").header("accept", "application/json, text/event-stream").body(Body::from(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)).unwrap()).await.unwrap();
+        assert_eq!(init.status(), StatusCode::OK);
+        let list = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("mcp-protocol-version", "2025-11-25")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list = to_bytes(list.into_body(), usize::MAX).await.unwrap();
+        let list = std::str::from_utf8(&list).unwrap();
+        assert!(list.contains("read_cards") && list.contains("read_context"));
+        let response = router.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "localhost").header("content-type", "application/json").header("accept", "application/json, text/event-stream").header("mcp-protocol-version", "2025-11-25").body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_cards","arguments":{}}}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("agent-a"));
+        let context = router.oneshot(Request::builder().method("POST").uri("/mcp").header("host", "localhost").header("content-type", "application/json").header("accept", "application/json, text/event-stream").header("mcp-protocol-version", "2025-11-25").body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_context","arguments":{"item":"task-a"}}}"#)).unwrap()).await.unwrap();
+        let body = to_bytes(context.into_body(), usize::MAX).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("example"));
+    }
 
     #[tokio::test]
     async fn context_pagination_keeps_entries_with_same_timestamp() {

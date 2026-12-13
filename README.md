@@ -16,7 +16,7 @@ Context entries accept an optional `item` string. Filter `GET /entries` with opt
 
 ## MCP
 
-An MCP interface and a local stdio bridge are planned; neither is implemented yet.
+The stateless Streamable HTTP MCP endpoint at `/mcp` exposes `read_cards` and `read_context`. Context filters and cursor parameters match the HTTP API. MCP writes and the local stdio bridge are not implemented yet. The endpoint inherits the service's unrestricted read access and must remain on a trusted network.
 
 ## Architecture
 
