@@ -288,7 +288,7 @@ impl BoardMcp {
 
 fn app(state: Db, identities: Identities) -> Router {
     let mcp_db = state.clone();
-    let mut mcp_config = StreamableHttpServerConfig::default();
+    let mut mcp_config = StreamableHttpServerConfig::default().enforce_origin_validation();
     mcp_config.legacy_session_mode = false;
     mcp_config.json_response = true;
     let mcp = StreamableHttpService::new(
@@ -380,6 +380,8 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE cards(actor TEXT, body TEXT, updated_at INTEGER); INSERT INTO cards VALUES ('agent-a','{}',1); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','design','example',unixepoch(),'task-a')").unwrap();
         let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        let forbidden = router.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "localhost").header("origin", "https://untrusted.example").header("content-type", "application/json").header("accept", "application/json, text/event-stream").body(Body::from(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)).unwrap()).await.unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
         let init = router.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "localhost").header("content-type", "application/json").header("accept", "application/json, text/event-stream").body(Body::from(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)).unwrap()).await.unwrap();
         assert_eq!(init.status(), StatusCode::OK);
         let list = router
