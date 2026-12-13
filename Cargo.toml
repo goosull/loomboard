@@ -13,6 +13,9 @@ rmcp = { version = "3.13", default-features = false, features = ["base64", "clie
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-normalization = "0.1"
+percent-encoding = "2"
+regex = "1"
 subtle = "2"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "time"] }
 
