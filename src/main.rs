@@ -108,17 +108,22 @@ struct EntryFilter {
     item: Option<String>,
     since: Option<i64>,
     until: Option<i64>,
+    before_time: Option<i64>,
+    before_id: Option<i64>,
 }
 
 async fn entries(
     State(db): State<Db>,
     Query(filter): Query<EntryFilter>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    if filter.before_time.is_some() != filter.before_id.is_some() {
+        return Err((StatusCode::BAD_REQUEST, "both cursor values are required"));
+    }
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let mut stmt = db.prepare("SELECT actor, topic, content, created_at, item FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) ORDER BY created_at DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-    let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until, filter.item], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?, "item": row.get::<_, Option<String>>(4)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let mut stmt = db.prepare("SELECT actor, topic, content, created_at, item, rowid FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) AND (?6 IS NULL OR (created_at, rowid) < (?6, ?7)) ORDER BY created_at DESC, rowid DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until, filter.item, filter.before_time, filter.before_id], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?, "item": row.get::<_, Option<String>>(4)?, "id": row.get::<_, i64>(5)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?))
@@ -309,6 +314,42 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn context_pagination_keeps_entries_with_same_timestamp() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<201) INSERT INTO entries SELECT 'agent-a','design',cast(x as text),unixepoch(),'task-a' FROM n").unwrap();
+        let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        let first = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/entries?item=task-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page: serde_json::Value =
+            serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let rows = page.as_array().unwrap();
+        assert_eq!(rows.len(), 200);
+        let cursor = &rows[199];
+        let uri = format!(
+            "/entries?item=task-a&before_time={}&before_id={}",
+            cursor["created_at"], cursor["id"]
+        );
+        let second = router
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let page: serde_json::Value =
+            serde_json::from_slice(&to_bytes(second.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(page.as_array().unwrap().len(), 1);
+        assert_eq!(page[0]["content"], "1");
+    }
 
     #[tokio::test]
     async fn entries_migrate_and_filter_by_item() {
