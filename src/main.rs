@@ -72,7 +72,7 @@ fn migrate_entries(db: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 struct Card {
     state: String,
     last_step: String,
@@ -82,14 +82,14 @@ struct Card {
     links: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 struct Handoff {
     id: String,
     recipient: String,
     content: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 struct Entry {
     topic: String,
     content: String,
@@ -252,10 +252,99 @@ async fn pending(
 #[derive(Clone)]
 struct BoardMcp {
     db: Db,
+    identities: Identities,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct HandoffId {
+    id: String,
+}
+
+fn mcp_headers(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> HeaderMap {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .map(|parts| parts.headers.clone())
+        .unwrap_or_default()
+}
+
+fn mcp_write_error((status, message): ApiError) -> rmcp::ErrorData {
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        rmcp::ErrorData::internal_error(message, None)
+    } else {
+        rmcp::ErrorData::invalid_request(message, None)
+    }
 }
 
 #[tool_router(server_handler)]
 impl BoardMcp {
+    #[tool(description = "Write the authenticated agent's current card")]
+    async fn write_card(
+        &self,
+        Parameters(card): Parameters<Card>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        put_card(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Json(card),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("card saved".into())
+    }
+
+    #[tool(description = "Append a context entry as the authenticated agent")]
+    async fn write_context(
+        &self,
+        Parameters(entry): Parameters<Entry>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        add_entry(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Json(entry),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("context saved".into())
+    }
+
+    #[tool(description = "Create a handoff as the authenticated agent")]
+    async fn create_handoff(
+        &self,
+        Parameters(h): Parameters<Handoff>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        handoff(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Json(h),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("handoff created".into())
+    }
+
+    #[tool(description = "Acknowledge a handoff addressed to the authenticated agent")]
+    async fn ack_handoff(
+        &self,
+        Parameters(h): Parameters<HandoffId>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        acknowledge(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Path(h.id),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("handoff acknowledged".into())
+    }
     #[tool(description = "Read current board cards")]
     async fn read_cards(&self) -> Result<String, rmcp::ErrorData> {
         let Json(result) = cards(State(self.db.clone()))
@@ -288,11 +377,17 @@ impl BoardMcp {
 
 fn app(state: Db, identities: Identities) -> Router {
     let mcp_db = state.clone();
+    let mcp_identities = identities.clone();
     let mut mcp_config = StreamableHttpServerConfig::default().enforce_origin_validation();
     mcp_config.legacy_session_mode = false;
     mcp_config.json_response = true;
     let mcp = StreamableHttpService::new(
-        move || Ok(BoardMcp { db: mcp_db.clone() }),
+        move || {
+            Ok(BoardMcp {
+                db: mcp_db.clone(),
+                identities: mcp_identities.clone(),
+            })
+        },
         Arc::new(NeverSessionManager::default()),
         mcp_config,
     );
@@ -374,6 +469,84 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn mcp_writes_use_request_identity_and_recipient() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER)").unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let router = app(
+            db.clone(),
+            Arc::new(HashMap::from([
+                ("agent-a".into(), "a".repeat(32)),
+                ("agent-b".into(), "b".repeat(32)),
+            ])),
+        );
+        async fn call(
+            router: Router,
+            token: Option<String>,
+            name: &str,
+            arguments: serde_json::Value,
+        ) -> serde_json::Value {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-11-25");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
+            let response = router
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap()
+        }
+        let card = serde_json::json!({"state":"active","last_step":"done","next_step":"test","eta":"soon","blocker":"none","links":"none"});
+        let denied = call(router.clone(), None, "write_card", card.clone()).await;
+        assert!(denied.get("error").is_some());
+        let saved = call(router.clone(), Some("a".repeat(32)), "write_card", card).await;
+        assert!(saved.get("result").is_some());
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .query_row("SELECT actor FROM cards", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "agent-a"
+        );
+        let handoff = serde_json::json!({"id":"one","recipient":"agent-b","content":"work"});
+        assert!(call(
+            router.clone(),
+            Some("a".repeat(32)),
+            "create_handoff",
+            handoff
+        )
+        .await
+        .get("result")
+        .is_some());
+        assert!(call(
+            router.clone(),
+            Some("a".repeat(32)),
+            "ack_handoff",
+            serde_json::json!({"id":"one"})
+        )
+        .await
+        .get("error")
+        .is_some());
+        assert!(call(
+            router,
+            Some("b".repeat(32)),
+            "ack_handoff",
+            serde_json::json!({"id":"one"})
+        )
+        .await
+        .get("result")
+        .is_some());
+    }
 
     #[tokio::test]
     async fn mcp_exposes_board_read_tools() {

@@ -16,7 +16,7 @@ Context entries accept an optional `item` string. Filter `GET /entries` with opt
 
 ## MCP
 
-The stateless Streamable HTTP MCP endpoint at `/mcp` exposes `read_cards` and `read_context`. Context filters and cursor parameters match the HTTP API. MCP writes and the local stdio bridge are not implemented yet. The endpoint inherits the service's unrestricted read access and must remain on a trusted network.
+The stateless Streamable HTTP MCP endpoint at `/mcp` exposes `read_cards`, `read_context`, `write_card`, `write_context`, `create_handoff`, and `ack_handoff`. Context filters and cursor parameters match the HTTP API. Write requests must supply the agent's Bearer credential in the HTTP Authorization header; the writer is derived from that credential, and only the recipient can acknowledge a handoff. The local stdio bridge is not implemented yet. Read access is unrestricted and the endpoint must remain on a trusted network.
 
 ## Architecture
 
