@@ -29,3 +29,9 @@ The prototype uses one Rust HTTP process and SQLite. Cards are current snapshots
 References: [LangGraph persistence](https://docs.langchain.com/oss/python/langgraph/persistence) informed persistent shared context; [NATS JetStream delivery and acknowledgment](https://docs.nats.io/learn/jetstream/delivery-and-acknowledgment) informed explicit acknowledgments; the [official MCP Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) is the planned MCP implementation reference.
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE).
+
+### Handoff wake subscriber
+
+Run `loomboard-subscriber` on each machine that receives handoffs. Set `LOOMBOARD_SUBSCRIBER_CONFIG` to a private JSON configuration file (a regular file with mode `0600` or `0400` on Unix). It contains `board_url`, `state_file` and a `recipients` array; each recipient has an `id` and a private `webhook_url`. Keep this file outside the repository. URLs require HTTPS except for loopback HTTP. The machine makes outbound requests to the board and to its configured webhook; the board never connects back to the machine.
+
+The subscriber polls pending IDs and sends a JSON object with `handoff_id` to the corresponding webhook. It handles only the oldest pending handoff per recipient, saving each attempt before sending and retrying after 30 seconds until the recipient acknowledges it on the board. A successful webhook response is not an acknowledgement. Configure the receiving automation to deduplicate by handoff ID, and make processing idempotent: a timeout or restart can leave a wake's outcome unknown, and the subscriber can deliver the same ID again. The state file must persist across restarts and be writable only by the subscriber's user. Run only one subscriber per machine. Actual latency depends on network and receiver availability.

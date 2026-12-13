@@ -1,0 +1,234 @@
+use reqwest::{Client, Url};
+use rusqlite::{params, Connection};
+use serde::Deserialize;
+use std::{
+    env,
+    io::Read,
+    net::IpAddr,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const RETRY_SECONDS: i64 = 30;
+
+#[derive(Deserialize)]
+struct Config {
+    board_url: String,
+    state_file: String,
+    recipients: Vec<Recipient>,
+}
+
+#[derive(Deserialize)]
+struct Recipient {
+    id: String,
+    webhook_url: String,
+}
+
+fn private_config(path: &Path) -> Result<Config, &'static str> {
+    let mut file = std::fs::File::open(path).map_err(|_| "cannot open configuration")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect configuration")?;
+    if !metadata.is_file() {
+        return Err("configuration must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("configuration must be private");
+        }
+    }
+    let mut input = String::new();
+    file.read_to_string(&mut input)
+        .map_err(|_| "cannot read configuration")?;
+    serde_json::from_str(&input).map_err(|_| "invalid configuration")
+}
+
+fn trusted_url(value: &str) -> Result<Url, &'static str> {
+    let url = Url::parse(value).map_err(|_| "invalid URL")?;
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+    {
+        return Err("URL must use HTTPS or loopback HTTP");
+    }
+    Ok(url)
+}
+
+fn reserve(db: &Connection, recipient: &str, id: &str, now: i64) -> rusqlite::Result<bool> {
+    let changed = db.execute("INSERT INTO attempts(recipient, handoff, next_attempt) VALUES (?1, ?2, ?3) ON CONFLICT(recipient, handoff) DO UPDATE SET next_attempt = excluded.next_attempt WHERE attempts.next_attempt <= ?4", params![recipient, id, now + RETRY_SECONDS, now])?;
+    Ok(changed == 1)
+}
+
+async fn poll(
+    client: &Client,
+    db: &Connection,
+    board: &Url,
+    recipient: &str,
+    webhook: &Url,
+    now: i64,
+) -> Result<(), &'static str> {
+    let mut pending = board.clone();
+    pending
+        .path_segments_mut()
+        .map_err(|_| "invalid board URL")?
+        .pop_if_empty()
+        .push("pending")
+        .push(recipient);
+    let ids: Vec<String> = client
+        .get(pending)
+        .send()
+        .await
+        .map_err(|_| "pending request failed")?
+        .error_for_status()
+        .map_err(|_| "pending request failed")?
+        .json()
+        .await
+        .map_err(|_| "invalid pending response")?;
+    if let Some(id) = ids.first() {
+        if reserve(db, recipient, id, now).map_err(|_| "cannot reserve wake")? {
+            client
+                .post(webhook.clone())
+                .json(&serde_json::json!({"handoff_id": id}))
+                .send()
+                .await
+                .map_err(|_| "wake request failed")?
+                .error_for_status()
+                .map_err(|_| "wake request failed")?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = env::var("LOOMBOARD_SUBSCRIBER_CONFIG").map_err(|_| "missing configuration file")?;
+    let config = private_config(Path::new(&path))?;
+    let board = trusted_url(&config.board_url)?;
+    let mut seen = std::collections::HashSet::new();
+    let recipients = config
+        .recipients
+        .into_iter()
+        .map(|recipient| {
+            if recipient.id.is_empty() || !seen.insert(recipient.id.clone()) {
+                return Err("invalid recipient");
+            }
+            Ok((recipient.id, trusted_url(&recipient.webhook_url)?))
+        })
+        .collect::<Result<Vec<_>, &'static str>>()?;
+    if recipients.is_empty() {
+        return Err("no recipients configured".into());
+    }
+    let db = Connection::open(config.state_file).map_err(|_| "cannot open wake state")?;
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").map_err(|_| "cannot initialize wake state")?;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| "cannot initialize HTTP client")?;
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        for (recipient, webhook) in &recipients {
+            if let Err(error) = poll(&client, &db, &board, recipient, webhook, now).await {
+                eprintln!("{error}");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::State,
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex};
+
+    type TestState = Arc<Mutex<(Vec<String>, Vec<String>)>>;
+
+    #[tokio::test]
+    async fn retries_wakes_and_serializes_each_recipient() {
+        let state = Arc::new(Mutex::new((
+            vec!["first".to_string(), "second".to_string()],
+            Vec::<String>::new(),
+        )));
+        let app = Router::new()
+            .route(
+                "/pending/{recipient}",
+                get(|State(s): State<TestState>| async move { Json(s.lock().unwrap().0.clone()) }),
+            )
+            .route(
+                "/hook",
+                post(
+                    |State(s): State<TestState>, Json(body): Json<serde_json::Value>| async move {
+                        let mut s = s.lock().unwrap();
+                        s.1.push(body["handoff_id"].as_str().unwrap().to_owned());
+                        if s.1.len() == 1 {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::NO_CONTENT
+                        }
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").unwrap();
+        let hook = base.join("/hook").unwrap();
+        let client = Client::new();
+        assert!(poll(&client, &db, &base, "agent-a", &hook, 100)
+            .await
+            .is_err());
+        poll(&client, &db, &base, "agent-a", &hook, 101)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().1, ["first"]);
+        poll(&client, &db, &base, "agent-a", &hook, 130)
+            .await
+            .unwrap();
+        state.lock().unwrap().0.remove(0);
+        poll(&client, &db, &base, "agent-a", &hook, 131)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().1, ["first", "first", "second"]);
+        server.abort();
+    }
+
+    #[test]
+    fn reservation_survives_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "loomboard-test-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").unwrap();
+        assert!(reserve(&db, "agent-a", "first", 100).unwrap());
+        drop(db);
+        let db = Connection::open(&path).unwrap();
+        assert!(!reserve(&db, "agent-a", "first", 129).unwrap());
+        assert!(reserve(&db, "agent-a", "first", 130).unwrap());
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+}
