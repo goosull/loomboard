@@ -322,6 +322,31 @@ fn mcp_write_error((status, message): ApiError) -> rmcp::ErrorData {
 
 #[tool_router(server_handler)]
 impl BoardMcp {
+    #[tool(description = "List pending handoff IDs for the authenticated agent")]
+    async fn list_pending_handoffs(
+        &self,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let recipient = actor(&mcp_headers(&context), &self.identities).map_err(mcp_write_error)?;
+        let Json(result) = pending(State(self.db.clone()), Path(recipient))
+            .await
+            .map_err(mcp_write_error)?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
+
+    #[tool(description = "Read a handoff by ID")]
+    async fn read_handoff(
+        &self,
+        Parameters(h): Parameters<HandoffId>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Json(result) = get_handoff(State(self.db.clone()), Path(h.id))
+            .await
+            .map_err(mcp_write_error)?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
+
     #[tool(description = "Claim a card for the authenticated agent")]
     async fn claim_card(
         &self,
@@ -703,6 +728,39 @@ mod tests {
         .is_some());
         assert!(call(
             router.clone(),
+            None,
+            "list_pending_handoffs",
+            serde_json::json!({})
+        )
+        .await
+        .get("error")
+        .is_some());
+        let sender_pending = call(
+            router.clone(),
+            Some("a".repeat(32)),
+            "list_pending_handoffs",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!sender_pending.to_string().contains("one"));
+        let recipient_pending = call(
+            router.clone(),
+            Some("b".repeat(32)),
+            "list_pending_handoffs",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(recipient_pending.to_string().contains("one"));
+        let read = call(
+            router.clone(),
+            Some("b".repeat(32)),
+            "read_handoff",
+            serde_json::json!({"id":"one"}),
+        )
+        .await;
+        assert!(read.to_string().contains("work"));
+        assert!(call(
+            router.clone(),
             Some("a".repeat(32)),
             "ack_handoff",
             serde_json::json!({"id":"one"})
@@ -711,7 +769,7 @@ mod tests {
         .get("error")
         .is_some());
         assert!(call(
-            router,
+            router.clone(),
             Some("b".repeat(32)),
             "ack_handoff",
             serde_json::json!({"id":"one"})
@@ -719,6 +777,14 @@ mod tests {
         .await
         .get("result")
         .is_some());
+        let acknowledged = call(
+            router,
+            Some("b".repeat(32)),
+            "list_pending_handoffs",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!acknowledged.to_string().contains("one"));
     }
 
     #[tokio::test]
