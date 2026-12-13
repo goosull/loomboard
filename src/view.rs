@@ -74,12 +74,12 @@ pub(crate) async fn board(State(db): State<Db>) -> Result<Html<String>, ApiError
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
         let pending_count: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM handoffs WHERE acknowledged_at IS NULL",
+                "SELECT COUNT(*) FROM handoffs WHERE acknowledged_at IS NULL AND cancelled_at IS NULL",
                 [],
                 |row| row.get(0),
             )
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-        let mut stmt = db.prepare("SELECT id, sender, recipient, content, acknowledged_at FROM handoffs ORDER BY acknowledged_at IS NULL DESC, rowid DESC LIMIT 50").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+        let mut stmt = db.prepare("SELECT id, sender, recipient, content, acknowledged_at, format, cancelled_at FROM handoffs ORDER BY (acknowledged_at IS NULL AND cancelled_at IS NULL) DESC, rowid DESC LIMIT 50").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
@@ -88,6 +88,8 @@ pub(crate) async fn board(State(db): State<Db>) -> Result<Html<String>, ApiError
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             })
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
@@ -147,27 +149,41 @@ pub(crate) async fn board(State(db): State<Db>) -> Result<Html<String>, ApiError
         entry_html.push_str("<p class=\"empty\">No context yet.</p>");
     }
     let mut handoff_html = String::new();
-    for (id, sender, recipient, content, ack) in &handoffs {
-        let timing = ack
-            .map(|t| format!("Acknowledged {}", age(now, Some(t))))
-            .unwrap_or_else(|| "Pending · age unavailable".into());
-        let display = serde_json::from_str::<Signal>(content).map_or_else(
-            |_| content.clone(),
-            |signal| {
-                format!(
-                    "{} (context: {})",
-                    signal.action,
-                    signal
-                        .context_refs
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            },
-        );
-        handoff_html.push_str(&format!("<article class=\"handoff\"><span class=\"stamp\">{}</span><span class=\"pill\">{}</span><div class=\"entrytitle\">{} → {}</div><div class=\"meta\">{}</div><p>{}</p></article>",escape(&timing),if ack.is_some(){"Done"}else{"Pending"},escape(sender),escape(recipient),escape(id),escape(&display)));
+    for (id, sender, recipient, content, ack, format, cancelled) in &handoffs {
+        let timing = if let Some(t) = cancelled {
+            format!("Cancelled {}", age(now, Some(*t)))
+        } else {
+            ack.map(|t| format!("Acknowledged {}", age(now, Some(t))))
+                .unwrap_or_else(|| "Pending · age unavailable".into())
+        };
+        let display = if format == "signal-v1" {
+            let signal: Signal = serde_json::from_str(content)
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "invalid stored signal"))?;
+            format!(
+                "{} (context: {})",
+                signal.action,
+                signal
+                    .context_refs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else if format == "legacy" {
+            content.clone()
+        } else {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "unknown handoff format"));
+        };
+        let status = if cancelled.is_some() {
+            "Cancelled"
+        } else if ack.is_some() {
+            "Done"
+        } else {
+            "Pending"
+        };
+        handoff_html.push_str(&format!("<article class=\"handoff\"><span class=\"stamp\">{}</span><span class=\"pill\">{}</span><div class=\"entrytitle\">{} → {}</div><div class=\"meta\">{}</div><p>{}</p></article>",escape(&timing),status,escape(sender),escape(recipient),escape(id),escape(&display)));
     }
+
     if handoff_html.is_empty() {
         handoff_html.push_str("<p class=\"empty\">No handoffs yet.</p>");
     }

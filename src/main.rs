@@ -72,11 +72,49 @@ fn actor(headers: &HeaderMap, identities: &Identities) -> Result<String, ApiErro
         .ok_or((StatusCode::UNAUTHORIZED, "authentication required"))
 }
 
-fn purge_old_entries(db: &Connection) -> rusqlite::Result<usize> {
-    db.execute(
-        "DELETE FROM entries WHERE created_at < unixepoch() - 7776000",
+fn purge_old_entries(db: &Connection, pin_pending: bool) -> rusqlite::Result<usize> {
+    if !pin_pending {
+        return db.execute(
+            "DELETE FROM entries WHERE created_at < unixepoch()-7776000",
+            [],
+        );
+    }
+    db.execute("DELETE FROM entries WHERE created_at < unixepoch()-7776000 AND NOT EXISTS (SELECT 1 FROM handoffs h, json_each(CASE WHEN json_valid(h.content) THEN h.content ELSE '{}' END, '$.context_refs') ref WHERE h.format='signal-v1' AND h.acknowledged_at IS NULL AND h.cancelled_at IS NULL AND ref.value = entries.id)", [])
+}
+
+fn migrate_handoffs(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    let has_format: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('handoffs') WHERE name='format')",
         [],
-    )
+        |r| r.get(0),
+    )?;
+    if !has_format {
+        tx.execute(
+            "ALTER TABLE handoffs ADD COLUMN format TEXT NOT NULL DEFAULT 'legacy'",
+            [],
+        )?;
+    }
+    let has_cancelled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('handoffs') WHERE name='cancelled_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_cancelled {
+        tx.execute("ALTER TABLE handoffs ADD COLUMN cancelled_at INTEGER", [])?;
+    }
+    tx.commit()
+}
+
+fn canonical_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+            }
+        })
 }
 
 fn migrate_entries(db: &mut Connection) -> rusqlite::Result<()> {
@@ -187,15 +225,20 @@ async fn get_handoff(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    db.query_row("SELECT id, sender, recipient, content, acknowledged_at FROM handoffs WHERE id=?1", [id], |row| {
-        let content: String = row.get(3)?;
-        let mut result = serde_json::json!({"id":row.get::<_,String>(0)?, "sender":row.get::<_,String>(1)?, "recipient":row.get::<_,String>(2)?, "acknowledged_at":row.get::<_,Option<i64>>(4)?});
-        if let Ok(signal) = serde_json::from_str::<Signal>(&content) {
-            result["action"] = signal.action.into();
-            result["context_refs"] = serde_json::json!(signal.context_refs);
-        } else { result["content"] = content.into(); }
-        Ok(Json(result))
-    }).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown handoff"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
+    let (id, sender, recipient, content, acknowledged_at, format, cancelled_at): (String,String,String,String,Option<i64>,String,Option<i64>) = db.query_row("SELECT id, sender, recipient, content, acknowledged_at, format, cancelled_at FROM handoffs WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown handoff"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })?;
+    let mut result = serde_json::json!({"id":id, "sender":sender, "recipient":recipient, "acknowledged_at":acknowledged_at});
+    if format == "signal-v1" {
+        let signal: Signal = serde_json::from_str(&content)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "invalid stored signal"))?;
+        result["action"] = signal.action.into();
+        result["context_refs"] = serde_json::json!(signal.context_refs);
+        result["cancelled_at"] = serde_json::json!(cancelled_at);
+    } else if format == "legacy" {
+        result["content"] = content.into();
+    } else {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "unknown handoff format"));
+    }
+    Ok(Json(result))
 }
 
 async fn get_entry(
@@ -205,7 +248,7 @@ async fn get_entry(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    db.query_row("SELECT id, actor, topic, content, created_at, item FROM entries WHERE id=?1 AND created_at >= unixepoch()-7776000", [id], |row| Ok(Json(serde_json::json!({"id":row.get::<_,i64>(0)?, "actor":row.get::<_,String>(1)?, "topic":row.get::<_,String>(2)?, "content":row.get::<_,String>(3)?, "created_at":row.get::<_,i64>(4)?, "item":row.get::<_,Option<String>>(5)?})))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown context entry"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
+    db.query_row("SELECT id, actor, topic, content, created_at, item FROM entries WHERE id=?1 AND (created_at >= unixepoch()-7776000 OR EXISTS (SELECT 1 FROM handoffs h, json_each(CASE WHEN json_valid(h.content) THEN h.content ELSE '{}' END, '$.context_refs') ref WHERE h.format='signal-v1' AND h.acknowledged_at IS NULL AND h.cancelled_at IS NULL AND ref.value=entries.id))", [id], |row| Ok(Json(serde_json::json!({"id":row.get::<_,i64>(0)?, "actor":row.get::<_,String>(1)?, "topic":row.get::<_,String>(2)?, "content":row.get::<_,String>(3)?, "created_at":row.get::<_,i64>(4)?, "item":row.get::<_,Option<String>>(5)?})))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown context entry"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
 }
 
 async fn acknowledge(
@@ -218,7 +261,24 @@ async fn acknowledge(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let n = db.execute("UPDATE handoffs SET acknowledged_at=COALESCE(acknowledged_at, unixepoch()) WHERE id=?1 AND recipient=?2", params![id, actor]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let n = db.execute("UPDATE handoffs SET acknowledged_at=COALESCE(acknowledged_at, unixepoch()) WHERE id=?1 AND recipient=?2 AND cancelled_at IS NULL", params![id, actor]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    if n == 0 {
+        return Err((StatusCode::NOT_FOUND, "unknown handoff"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_handoff(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let actor = actor(&headers, &identities)?;
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let n = db.execute("UPDATE handoffs SET cancelled_at=COALESCE(cancelled_at, unixepoch()) WHERE id=?1 AND sender=?2 AND acknowledged_at IS NULL AND format='signal-v1'", params![id, actor]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     if n == 0 {
         return Err((StatusCode::NOT_FOUND, "unknown handoff"));
     }
@@ -317,11 +377,12 @@ async fn handoff(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    if h.id.is_empty()
-        || h.id.len() > 128
+    if !canonical_uuid(&h.id)
         || h.action.trim().is_empty()
         || h.action.len() > 160
-        || h.action.chars().any(char::is_control)
+        || h.action
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
         || h.context_refs.is_empty()
         || h.context_refs.len() > 20
         || h.context_refs.iter().any(|id| *id <= 0)
@@ -343,7 +404,7 @@ async fn handoff(
         context_refs: h.context_refs,
     })
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "encoding error"))?;
-    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING", params![h.id, actor, h.recipient, content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content, format) VALUES (?1, ?2, ?3, ?4, 'signal-v1') ON CONFLICT(id) DO NOTHING", params![h.id, actor, h.recipient, content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     if changed == 0 {
         return Err((StatusCode::CONFLICT, "handoff id already exists"));
     }
@@ -359,7 +420,7 @@ async fn pending(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     let mut stmt = db
         .prepare(
-            "SELECT id FROM handoffs WHERE recipient=?1 AND acknowledged_at IS NULL ORDER BY rowid",
+            "SELECT id FROM handoffs WHERE recipient=?1 AND acknowledged_at IS NULL AND cancelled_at IS NULL ORDER BY rowid",
         )
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     let rows = stmt
@@ -410,6 +471,22 @@ fn mcp_write_error((status, message): ApiError) -> rmcp::ErrorData {
 
 #[tool_router(server_handler)]
 impl BoardMcp {
+    #[tool(description = "Cancel an unacknowledged signal sent by the authenticated agent")]
+    async fn cancel_handoff(
+        &self,
+        Parameters(h): Parameters<HandoffId>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        cancel_handoff(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Path(h.id),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("handoff cancelled".into())
+    }
     #[tool(description = "Read a context entry by ID")]
     async fn read_context_entry(
         &self,
@@ -627,6 +704,7 @@ fn app_with_context(
         .route("/handoffs", post(handoff))
         .route("/handoffs/{id}", get(get_handoff))
         .route("/handoffs/{id}/ack", post(acknowledge))
+        .route("/handoffs/{id}/cancel", post(cancel_handoff))
         .route("/pending/{recipient}", get(pending))
         .with_state(state)
         .layer(Extension(identities))
@@ -687,12 +765,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("identity file must contain unique nonempty identities with distinct unpadded base64url tokens of at least 32 characters".into());
     }
     let mut db = Connection::open(env::var("BOARD_DB").unwrap_or_else(|_| "board.sqlite".into()))?;
-    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER); CREATE TABLE IF NOT EXISTS entries(actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);")?;
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE IF NOT EXISTS entries(actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);")?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL);",
     )?;
     migrate_entries(&mut db)?;
-    purge_old_entries(&db)?;
+    migrate_handoffs(&mut db)?;
+    let pin_pending = match env::var("BOARD_PIN_PENDING_CONTEXT") {
+        Ok(value) if value == "true" => true,
+        Ok(value) if value == "false" => false,
+        Err(env::VarError::NotPresent) => true,
+        _ => return Err("invalid pending context retention setting".into()),
+    };
+    purge_old_entries(&db, pin_pending)?;
     let state = Arc::new(Mutex::new(db));
     let cleanup_db = Arc::clone(&state);
     tokio::spawn(async move {
@@ -700,7 +785,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             interval.tick().await;
             if let Ok(db) = cleanup_db.lock() {
-                if let Err(error) = purge_old_entries(&db) {
+                if let Err(error) = purge_old_entries(&db, pin_pending) {
                     eprintln!("retention cleanup failed: {error}");
                 }
             }
@@ -793,7 +878,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_writes_use_request_identity_and_recipient() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
             db.clone(),
@@ -873,7 +958,7 @@ mod tests {
         )
         .await;
         assert!(context.to_string().contains("context"));
-        let handoff = serde_json::json!({"id":"one","recipient":"agent-b","action":"work","context_refs":[1]});
+        let handoff = serde_json::json!({"id":"00000000-0000-4000-8000-000000000001","recipient":"agent-b","action":"work","context_refs":[1]});
         assert!(call(
             router.clone(),
             Some("a".repeat(32)),
@@ -899,7 +984,9 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        assert!(!sender_pending.to_string().contains("one"));
+        assert!(!sender_pending
+            .to_string()
+            .contains("00000000-0000-4000-8000-000000000001"));
         let recipient_pending = call(
             router.clone(),
             Some("b".repeat(32)),
@@ -907,12 +994,14 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        assert!(recipient_pending.to_string().contains("one"));
+        assert!(recipient_pending
+            .to_string()
+            .contains("00000000-0000-4000-8000-000000000001"));
         let read = call(
             router.clone(),
             Some("b".repeat(32)),
             "read_handoff",
-            serde_json::json!({"id":"one"}),
+            serde_json::json!({"id":"00000000-0000-4000-8000-000000000001"}),
         )
         .await;
         assert!(read.to_string().contains("work"));
@@ -920,7 +1009,7 @@ mod tests {
             router.clone(),
             Some("a".repeat(32)),
             "ack_handoff",
-            serde_json::json!({"id":"one"})
+            serde_json::json!({"id":"00000000-0000-4000-8000-000000000001"})
         )
         .await
         .get("error")
@@ -929,7 +1018,7 @@ mod tests {
             router.clone(),
             Some("b".repeat(32)),
             "ack_handoff",
-            serde_json::json!({"id":"one"})
+            serde_json::json!({"id":"00000000-0000-4000-8000-000000000001"})
         )
         .await
         .get("result")
@@ -941,7 +1030,9 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        assert!(!acknowledged.to_string().contains("one"));
+        assert!(!acknowledged
+            .to_string()
+            .contains("00000000-0000-4000-8000-000000000001"));
     }
 
     #[tokio::test]
@@ -1007,7 +1098,7 @@ mod tests {
         let cursor = &rows[199];
         {
             let db_guard = db.lock().unwrap();
-            assert_eq!(purge_old_entries(&db_guard).unwrap(), 100);
+            assert_eq!(purge_old_entries(&db_guard, false).unwrap(), 100);
             db_guard.execute_batch("VACUUM;").unwrap();
         }
         let uri = format!(
@@ -1101,7 +1192,7 @@ mod tests {
     #[tokio::test]
     async fn card_routes_use_authenticated_writer_and_preserve_response_shape() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER)").unwrap();
         let router = app(
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
@@ -1165,7 +1256,8 @@ mod tests {
     #[tokio::test]
     async fn signals_require_existing_context_and_preserve_legacy_reads() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES(1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); INSERT INTO handoffs VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES(1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
+        db.execute("INSERT INTO handoffs(id,sender,recipient,content) VALUES('json-legacy','agent-a','agent-b',?1)", [r#"{"action":"Review","context_refs":[1]}"#]).unwrap();
         let router = app(
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([
@@ -1186,7 +1278,20 @@ mod tests {
             router
                 .clone()
                 .oneshot(post(
-                    r#"{"id":"new","recipient":"agent-b","action":"Review","context_refs":[99]}"#
+                    r#"{"id":"invalid","recipient":"agent-b","action":"Review","context_refs":[1]}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(router.clone().oneshot(post(r#"{"id":"00000000-0000-4000-8000-000000000002","recipient":"missing","action":"Review","context_refs":[1]}"#)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(router.clone().oneshot(post("{\"id\":\"00000000-0000-4000-8000-000000000002\",\"recipient\":\"agent-b\",\"action\":\"a\u{2028}b\",\"context_refs\":[1]}")).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(post(
+                    r#"{"id":"00000000-0000-4000-8000-000000000002","recipient":"agent-b","action":"Review","context_refs":[99]}"#
                 ))
                 .await
                 .unwrap()
@@ -1206,7 +1311,7 @@ mod tests {
             router
                 .clone()
                 .oneshot(post(
-                    r#"{"id":"new","recipient":"agent-b","action":"Review","context_refs":[1]}"#
+                    r#"{"id":"00000000-0000-4000-8000-000000000002","recipient":"agent-b","action":"Review","context_refs":[1]}"#
                 ))
                 .await
                 .unwrap()
@@ -1217,7 +1322,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/handoffs/new")
+                    .uri("/handoffs/00000000-0000-4000-8000-000000000002")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1229,6 +1334,47 @@ mod tests {
         assert_eq!(signal["action"], "Review");
         assert_eq!(signal["context_refs"], serde_json::json!([1]));
         assert!(signal.get("content").is_none());
+        let cancelled = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/handoffs/00000000-0000-4000-8000-000000000002/cancel")
+                    .header("authorization", format!("Bearer {}", "a".repeat(32)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::NO_CONTENT);
+        let ack = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/handoffs/00000000-0000-4000-8000-000000000002/ack")
+                    .header("authorization", format!("Bearer {}", "b".repeat(32)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack.status(), StatusCode::NOT_FOUND);
+        let shaped = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/handoffs/json-legacy")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let shaped: serde_json::Value =
+            serde_json::from_slice(&to_bytes(shaped.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(shaped.get("content").is_some());
+        assert!(shaped.get("action").is_none());
         let legacy = router
             .oneshot(
                 Request::builder()
@@ -1247,7 +1393,7 @@ mod tests {
     #[tokio::test]
     async fn context_identity_can_write_only_context() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT)").unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT)").unwrap();
         let router = app_with_context(
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
@@ -1320,7 +1466,7 @@ mod tests {
     #[tokio::test]
     async fn board_view_renders_and_escapes_content() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); INSERT INTO cards VALUES ('agent-a', '{\"state\":\"working\",\"last_step\":\"<script>alert(1)</script>\",\"next_step\":\"next\",\"eta\":\"<soon>\",\"blocker\":\"none\",\"links\":\"javascript:alert(1)\"}', unixepoch()); INSERT INTO handoffs VALUES ('one','agent-a','agent-b','<unsafe>',NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO cards VALUES ('agent-a', '{\"state\":\"working\",\"last_step\":\"<script>alert(1)</script>\",\"next_step\":\"next\",\"eta\":\"<soon>\",\"blocker\":\"none\",\"links\":\"javascript:alert(1)\"}', unixepoch()); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES ('one','agent-a','agent-b','<unsafe>',NULL)").unwrap();
         let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
         let response = router
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -1346,7 +1492,7 @@ mod tests {
     fn retention_deletes_only_entries_older_than_90_days() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE entries(created_at INTEGER NOT NULL); INSERT INTO entries VALUES (unixepoch()-7776001), (unixepoch()-1)").unwrap();
-        assert_eq!(purge_old_entries(&db).unwrap(), 1);
+        assert_eq!(purge_old_entries(&db, false).unwrap(), 1);
         assert_eq!(
             db.query_row("SELECT count(*) FROM entries", [], |row| row
                 .get::<_, i64>(0))
@@ -1355,10 +1501,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn handoff_upgrade_preserves_legacy_format() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, content TEXT, acknowledged_at INTEGER); INSERT INTO handoffs VALUES('old','legacy',NULL)").unwrap();
+        migrate_handoffs(&mut db).unwrap();
+        migrate_handoffs(&mut db).unwrap();
+        let format: String = db
+            .query_row("SELECT format FROM handoffs WHERE id='old'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(format, "legacy");
+    }
+
+    #[test]
+    fn pending_signals_pin_entries_until_acknowledged_or_cancelled() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, created_at INTEGER); INSERT INTO entries VALUES (1,unixepoch()-7776001),(2,unixepoch()-7776001),(3,unixepoch()-7776001),(4,unixepoch()-7776001); CREATE TABLE handoffs(id TEXT PRIMARY KEY, content TEXT NOT NULL, format TEXT NOT NULL, acknowledged_at INTEGER, cancelled_at INTEGER); INSERT INTO handoffs VALUES ('a','{\"action\":\"Review\",\"context_refs\":[1]}','signal-v1',NULL,NULL),('b','{\"action\":\"Review\",\"context_refs\":[2]}','signal-v1',NULL,NULL),('c','{\"action\":\"Review\",\"context_refs\":[3]}','legacy',NULL,NULL),('d','{\"action\":\"Review\",\"context_refs\":[4]}','signal-v1',unixepoch(),NULL)").unwrap();
+        assert_eq!(purge_old_entries(&db, true).unwrap(), 2);
+        db.execute_batch("UPDATE handoffs SET acknowledged_at=unixepoch() WHERE id='a'; UPDATE handoffs SET cancelled_at=unixepoch() WHERE id='b'").unwrap();
+        assert_eq!(purge_old_entries(&db, true).unwrap(), 2);
+        db.execute_batch("INSERT INTO entries VALUES (1,unixepoch()-7776001); UPDATE handoffs SET acknowledged_at=NULL WHERE id='a'").unwrap();
+        assert_eq!(purge_old_entries(&db, false).unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn writer_identity_and_recipient_acknowledgement() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let identities = Arc::new(HashMap::from([
             ("agent-a".into(), "a".repeat(32)),
@@ -1379,7 +1550,7 @@ mod tests {
                 Extension(identities.clone()),
                 headers.clone(),
                 Json(Handoff {
-                    id: "one".into(),
+                    id: "00000000-0000-4000-8000-000000000001".into(),
                     recipient: "agent-b".into(),
                     action: "work".into(),
                     context_refs: vec![1]
@@ -1394,7 +1565,7 @@ mod tests {
                 State(db.clone()),
                 Extension(identities.clone()),
                 headers,
-                Path("one".into())
+                Path("00000000-0000-4000-8000-000000000001".into())
             )
             .await
             .unwrap_err()
@@ -1411,7 +1582,7 @@ mod tests {
                 State(db),
                 Extension(identities),
                 recipient,
-                Path("one".into())
+                Path("00000000-0000-4000-8000-000000000001".into())
             )
             .await
             .unwrap(),
