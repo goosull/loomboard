@@ -1010,7 +1010,7 @@ mod tests {
     #[tokio::test]
     async fn board_view_renders_and_escapes_content() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); INSERT INTO cards VALUES ('agent-a', '{\"state\":\"working\",\"last_step\":\"<script>alert(1)</script>\",\"next_step\":\"next\",\"blocker\":\"none\",\"links\":\"javascript:alert(1)\"}', unixepoch()); INSERT INTO handoffs VALUES ('one','agent-a','agent-b','<unsafe>',NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); INSERT INTO cards VALUES ('agent-a', '{\"state\":\"working\",\"last_step\":\"<script>alert(1)</script>\",\"next_step\":\"next\",\"eta\":\"<soon>\",\"blocker\":\"none\",\"links\":\"javascript:alert(1)\"}', unixepoch()); INSERT INTO handoffs VALUES ('one','agent-a','agent-b','<unsafe>',NULL)").unwrap();
         let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
         let response = router
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -1026,6 +1026,7 @@ mod tests {
         .unwrap();
         assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(body.contains("&lt;unsafe&gt;"));
+        assert!(body.contains("ETA</span>&lt;soon&gt;"));
         assert!(!body.contains("<script>"));
         assert!(!body.contains("href=\"javascript:"));
         assert!(body.contains("Pending handoffs"));
