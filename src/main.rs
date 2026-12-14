@@ -365,6 +365,10 @@ struct DecisionQuery {
     scope: Option<String>,
     /// Include superseded decisions (default false).
     include_superseded: Option<bool>,
+    /// Page size, 1 to 200 (default 50, or 100 with only a scope).
+    limit: Option<i64>,
+    /// Rows to skip, newest first (default 0).
+    offset: Option<i64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -419,13 +423,15 @@ fn find_decisions(
         args.push(scope);
         format!("(COALESCE(json_array_length(scope),0)=0 OR EXISTS (SELECT 1 FROM json_each(scope) WHERE value=?{}))", args.len())
     });
-    let limit = if scoped.is_some() && !either { 100 } else { 50 };
+    let default_limit = if scoped.is_some() && !either { 100 } else { 50 };
+    let limit = filter.limit.unwrap_or(default_limit).clamp(1, 200);
+    let offset = filter.offset.unwrap_or(0).max(0);
     let glue = if either { " OR " } else { " AND " };
     let conds: Vec<String> = words.into_iter().chain(scoped).collect();
     if !conds.is_empty() {
         sql.push_str(&format!(" AND ({})", conds.join(glue)));
     }
-    sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit}"));
+    sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit} OFFSET {offset}"));
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -2157,6 +2163,10 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(get("/decisions?scope=bot-b").await, [4, 2]);
+        assert_eq!(get("/decisions?limit=1").await, [4]);
+        assert_eq!(get("/decisions?limit=1&offset=1").await, [2]);
+        assert_eq!(get("/decisions?limit=2&offset=1").await, [2]);
+        assert_eq!(get("/decisions?limit=0&offset=2").await, Vec::<i64>::new());
         assert_eq!(
             post(r#"{"text":"Second replacement","supersedes_id":1}"#).await,
             StatusCode::CONFLICT

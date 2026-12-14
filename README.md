@@ -83,6 +83,7 @@ A small durable table for decisions and waits, separate from context entries: **
 - `record_decision` (`POST /decisions`) needs the agent token. Giving `supersedes_id` marks that decision superseded in the same transaction. A repeated `dedupe_key` returns the existing decision's id and changes nothing. `supersede_decision` (`POST /decisions/{id}/supersede`) retires one by ID. Superseding an already superseded decision returns 409.
 - `search_decisions` (`GET /decisions?q=words`) matches every space-separated word against text and tags, case-insensitively for ASCII, newest first, at most 50.
 - `decisions_for_scope` (`GET /decisions?scope=name`) returns decisions whose scope contains the name or is empty, newest first, at most 100. `include_superseded=true` also returns retired rows.
+- `GET /decisions` (and `search_decisions`) also take `limit` (1 to 200, clamped) and `offset` (default 0) to page through every row, newest first by `id`; the response stays a plain JSON list and a short page is the last one.
 - `preflight` (`GET /preflight?q=words&scope=name`) returns decisions matching the words plus those for the scope in one call, at most 50. Read it before starting work.
 
 Reads are anonymous like the rest of the board; only writes need a token.
