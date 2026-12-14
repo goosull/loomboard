@@ -140,6 +140,12 @@ Issues and focused pull requests are welcome. Start with [CONTRIBUTING.md](CONTR
 
 `loomboard-ingest` listens only on IPv4 loopback port 8789 and exposes a separate MCP endpoint at `/mcp` with one tool, `write_context`. It accepts a short `summary`, `decision`, or `action` and an HTTPS `source_url`. Set `INGEST_TOKEN_FILE` to a private file containing a dedicated bearer token, and `INGEST_BOARD_TOKEN_FILE` to a different private file containing a context-only board writer token. Configure the board with `BOARD_CONTEXT_IDENTITIES_FILE`, a separate private JSON map from writer names to context-only tokens. Names and tokens must be unique across both identity files. These tokens can append entries but cannot authenticate card or handoff operations. The board has anonymous read routes, so this is a write scope, not a read-confidentiality boundary. Both files must contain distinct unpadded base64url tokens of at least 32 characters and have mode 0600 or 0400 on Unix. Do not put these files in the repository.
 
+Set `LOOMBOARD_SERVER_INSTRUCTIONS` to return an optional `instructions` string (at most 2000 characters) in the MCP `initialize` result, which clients can show to the connected agent. Unset or empty means no instructions are sent; a longer value stops startup with an error. For example:
+
+```sh
+LOOMBOARD_SERVER_INSTRUCTIONS="This board is private to its owner. Write only short derived summaries and never paste raw content."
+```
+
 Set `INGEST_PORT` to change the ingress port and `INGEST_BOARD_PORT` to match a customized `BOARD_PORT`. Both endpoints stay on loopback.
 
 Set `INGEST_SOURCE_RULES_FILE` to a private JSON array of source rules. Each rule has an exact HTTPS `origin`, a `path_segments` array of full-match regular expressions, and a `query_keys` object mapping permitted keys to full-match expressions. Each decoded, normalized path segment and query value must match its own expression. Missing or invalid rules, extra path segments, unknown or duplicate query keys, unsafe decoded values and unknown origins are rejected. For channel/message-style and page-ID-style links, replace the origins below with the exact approved HTTPS origins for your source before using these examples:
