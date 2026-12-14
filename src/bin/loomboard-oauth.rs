@@ -132,7 +132,37 @@ async fn metadata(State(c): State<Config>) -> impl IntoResponse {
         serde_json::json!({"resource": c.resource, "authorization_servers": [c.issuer], "scopes_supported": ["write_context"], "bearer_methods_supported": ["header"]}),
     )
 }
+fn valid_origin(headers: &axum::http::HeaderMap, resource: &str) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let Ok(origin) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let Ok(resource) = reqwest::Url::parse(resource) else {
+        return false;
+    };
+    origin.scheme() == "https"
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && origin.fragment().is_none()
+        && origin.username().is_empty()
+        && origin.password().is_none()
+        && origin.origin() == resource.origin()
+        && origin.origin().ascii_serialization() == value
+}
 async fn proxy(State(c): State<Config>, req: Request) -> Response {
+    if !valid_origin(req.headers(), &c.resource) {
+        eprintln!("oauth_request status=403");
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let allowed = match c.rate.lock() {
         Ok(mut rate) => {
             if rate.0.elapsed() >= Duration::from_secs(60) {
@@ -194,7 +224,6 @@ async fn forward(c: &Config, req: Request) -> Response {
         header::ACCEPT,
         header::CONTENT_TYPE,
         header::HeaderName::from_static("mcp-protocol-version"),
-        header::HeaderName::from_static("origin"),
     ] {
         if let Some(value) = parts.headers.get(&name) {
             out = out.header(name, value);
@@ -301,6 +330,23 @@ mod tests {
             ));
             v[key] = old;
         }
+    }
+    #[test]
+    fn origins_are_checked_against_the_public_resource() {
+        let resource = "https://board.example/mcp";
+        let mut h = axum::http::HeaderMap::new();
+        assert!(valid_origin(&h, resource));
+        h.insert(header::ORIGIN, "https://board.example".parse().unwrap());
+        assert!(valid_origin(&h, resource));
+        h.insert(header::ORIGIN, "https://foreign.example".parse().unwrap());
+        assert!(!valid_origin(&h, resource));
+        h.insert(
+            header::ORIGIN,
+            "https://board.example/path".parse().unwrap(),
+        );
+        assert!(!valid_origin(&h, resource));
+        h.insert(header::ORIGIN, "null".parse().unwrap());
+        assert!(!valid_origin(&h, resource));
     }
     #[tokio::test]
     async fn adapter_denies_wrong_tokens_and_never_forwards_them() {
