@@ -178,6 +178,17 @@ async fn add_entry(
     headers: HeaderMap,
     Json(entry): Json<Entry>,
 ) -> Result<StatusCode, ApiError> {
+    insert_entry(db, identities, context_identities, headers, entry)?;
+    Ok(StatusCode::CREATED)
+}
+
+fn insert_entry(
+    db: Db,
+    identities: Identities,
+    context_identities: ContextIdentities,
+    headers: HeaderMap,
+    entry: Entry,
+) -> Result<i64, ApiError> {
     let actor = actor(&headers, &identities).or_else(|_| actor(&headers, &context_identities.0))?;
     let db = db
         .lock()
@@ -187,7 +198,7 @@ async fn add_entry(
         params![actor, entry.topic, entry.content, entry.item],
     )
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-    Ok(StatusCode::CREATED)
+    Ok(db.last_insert_rowid())
 }
 
 #[derive(Default, Deserialize, schemars::JsonSchema)]
@@ -579,16 +590,15 @@ impl BoardMcp {
         Parameters(entry): Parameters<Entry>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<String, rmcp::ErrorData> {
-        add_entry(
-            State(self.db.clone()),
-            Extension(self.identities.clone()),
-            Extension(self.context_identities.clone()),
+        let id = insert_entry(
+            self.db.clone(),
+            self.identities.clone(),
+            self.context_identities.clone(),
             mcp_headers(&context),
-            Json(entry),
+            entry,
         )
-        .await
         .map_err(mcp_write_error)?;
-        Ok("context saved".into())
+        Ok(format!("context saved: {id}"))
     }
 
     #[tool(description = "Create a handoff as the authenticated agent")]
@@ -1036,6 +1046,68 @@ mod tests {
         assert!(!acknowledged
             .to_string()
             .contains("00000000-0000-4000-8000-000000000001"));
+    }
+
+    #[tokio::test]
+    async fn mcp_write_context_returns_id_usable_as_context_ref() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (7,'agent-a','old','old',unixepoch(),NULL)").unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let router = app(
+            db.clone(),
+            Arc::new(HashMap::from([
+                ("agent-a".into(), "a".repeat(32)),
+                ("agent-b".into(), "b".repeat(32)),
+            ])),
+        );
+        let call = |name: &str, arguments: serde_json::Value| {
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("authorization", format!("Bearer {}", "a".repeat(32)))
+                .body(Body::from(body))
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        let saved = call(
+            "write_context",
+            serde_json::json!({"topic":"task","content":"notes"}),
+        )
+        .await;
+        let text = saved["result"]["content"][0]["text"].as_str().unwrap();
+        let id: i64 = text
+            .strip_prefix("context saved: ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let inserted: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT id FROM entries WHERE topic='task'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(id, inserted);
+        assert_ne!(id, 7);
+        let handoff = call(
+            "create_handoff",
+            serde_json::json!({"id":"00000000-0000-4000-8000-000000000003","recipient":"agent-b","action":"work","context_refs":[id]}),
+        )
+        .await;
+        assert!(handoff.get("result").is_some(), "{handoff}");
+        assert!(handoff["result"].get("isError").is_none_or(|e| e == false));
     }
 
     #[tokio::test]
