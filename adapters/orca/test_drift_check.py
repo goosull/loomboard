@@ -1,4 +1,5 @@
 import json, os, sys, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drift_check as dc
@@ -27,36 +28,63 @@ class DriftTest(unittest.TestCase):
         self.assertEqual(ran, [["orca", "automations", "remove", "a1"],
                                ["orca", "automations", "edit", "a2", "--trigger", "FREQ=DAILY"]])
 
-    def test_fetch_reads_every_page(self):
-        urls, pages = [], [list(range(dc.PAGE)), [dc.PAGE, dc.PAGE + 1]]
+    def fetch(self, serve):
+        """Run fetch_decisions against serve(limit, offset) -> list; returns (rows, problem, urls)."""
+        urls = []
 
         class R:
+            def __init__(self, body): self.body = body
             def __enter__(self): return self
             def __exit__(self, *a): pass
-            def read(self): return json.dumps(
-                [{"id": i, "expected_state": {} if i == 3 else None if i % 2 else {"automation": "a"}} for i in pages.pop(0)]
-            ).encode()
+            def read(self): return json.dumps(self.body).encode()
 
-        orig = dc.urllib.request.urlopen
-        dc.urllib.request.urlopen = lambda u, timeout: urls.append(u) or R()
-        try:
-            rows, err = dc.fetch_decisions("http://x/")
-        finally:
-            dc.urllib.request.urlopen = orig
-        self.assertEqual(urls, ["http://x/decisions?limit=200&offset=0", "http://x/decisions?limit=200&offset=200"])
-        self.assertIsNone(err)
-        # ids 0..201 across both pages: odd ids are null (dropped), except 3 which is {} (kept)
+        def urlopen(u, timeout):
+            urls.append(u)
+            q = dict(kv.split("=") for kv in u.split("?")[1].split("&")) if "?" in u else {}
+            return R(serve(int(q.get("limit", 50)), int(q.get("offset", 0))))
+
+        with mock.patch.object(dc.urllib.request, "urlopen", urlopen):
+            rows, problem = dc.fetch_decisions("http://x/")
+        return rows, problem, urls
+
+    @staticmethod
+    def table(n, status="active"):
+        return [{"id": i, "status": status, "expected_state": {} if i == 3 else None if i % 2 else {"automation": "a"}}
+                for i in range(n)]
+
+    def test_consistent_reads_allow_apply(self):
+        data = self.table(dc.PAGE + 2)
+        rows, problem, urls = self.fetch(lambda limit, off: data[off:off + limit])
+        self.assertIsNone(problem)
+        self.assertEqual(urls[0], "http://x/decisions?limit=1")
+        self.assertEqual(urls[1:3], ["http://x/decisions?limit=200&offset=0", "http://x/decisions?limit=200&offset=200"])
+        self.assertEqual(len(urls), 1 + 2 * 2)  # probe plus two full reads
+        # null dropped, but {} kept (id 3)
         self.assertEqual(sorted(d["id"] for d in rows), sorted(set(range(0, 202, 2)) | {3}))
+        self.assertNotIn("report_only", dc.report(rows, {"local": []}, problem))
 
-    def test_failed_page_forces_report_only(self):
+    def test_server_ignoring_limit_is_report_only(self):
+        data = self.table(50)
+        rows, problem, _ = self.fetch(lambda limit, off: data)  # old server: always 50 rows
+        self.assertIn("ignores limit", problem)
+        self.assertIn("report_only", dc.report(rows, {"local": []}, problem))
+
+    def test_reads_that_differ_are_report_only(self):
+        reads = []
+
+        def serve(limit, off):
+            if limit == 200 and off == 0:
+                reads.append(1)
+            return self.table(5, "active" if len(reads) < 2 else "superseded")[off:off + limit]
+
+        rows, problem, _ = self.fetch(serve)
+        self.assertIn("changed between two reads", problem)
+        self.assertIn("report_only", dc.report(rows, {"local": []}, problem))
+
+    def test_failed_request_forces_report_only(self):
         def boom(u, timeout): raise OSError("down")
-        orig = dc.urllib.request.urlopen
-        dc.urllib.request.urlopen = boom
-        try:
-            rows, err = dc.fetch_decisions("http://x")
-        finally:
-            dc.urllib.request.urlopen = orig
-        self.assertEqual((rows, err), ([], "down"))
+        with mock.patch.object(dc.urllib.request, "urlopen", boom):
+            self.assertEqual(dc.fetch_decisions("http://x"), ([], "down"))
 
     def test_ambiguous_and_conflicting_targets_are_not_applied(self):
         dup = {"id": "z1", "name": "dup", "enabled": True, "rrule": None}

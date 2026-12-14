@@ -10,22 +10,38 @@ import argparse, json, os, subprocess, sys, urllib.request
 PAGE = 200  # the board's maximum page size (limit)
 
 
-def fetch_decisions(base):
-    """Reads every page. Returns (decisions with a non-null expected_state, error or None).
+def get_json(url):
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return json.load(r)
 
-    A failed page request stops the read and returns the error, so the report is partial."""
+
+def read_pages(base):
     rows, offset = [], 0
     while True:
-        url = "%s/decisions?limit=%d&offset=%d" % (base.rstrip("/"), PAGE, offset)
-        try:
-            with urllib.request.urlopen(url, timeout=30) as r:
-                page = json.load(r)
-        except (OSError, ValueError) as e:
-            return [d for d in rows if d.get("expected_state") is not None], str(e)
+        page = get_json("%s/decisions?limit=%d&offset=%d" % (base, PAGE, offset))
         rows += page
         if len(page) < PAGE:
-            return [d for d in rows if d.get("expected_state") is not None], None
+            return rows
         offset += PAGE
+
+
+def fetch_decisions(base):
+    """Returns (decisions with a non-null expected_state, problem or None).
+
+    A problem means --apply must not run: a request failed, the server ignores limit
+    (one-row probe returned more), or two full paged reads disagree on ids and statuses."""
+    base, rows, problem = base.rstrip("/"), [], None
+    try:
+        if len(get_json(base + "/decisions?limit=1")) > 1:
+            problem = "server ignores limit, so paging is unconfirmed"
+        rows = read_pages(base)
+        if not problem:
+            again = read_pages(base)
+            if sorted((d.get("id"), d.get("status")) for d in rows) != sorted((d.get("id"), d.get("status")) for d in again):
+                problem = "decisions changed between two reads"
+    except (OSError, ValueError) as e:
+        problem = str(e)
+    return [d for d in rows if d.get("expected_state") is not None], problem
 
 
 def orca(args, env=None):
@@ -117,7 +133,7 @@ def report(decisions, machines, page_error=None):
     rep = {"checked": len(valid), "ok": len(valid) - len(bad), "drift": drift,
            "invalid": invalid, "conflicts": conflicts}
     if page_error:
-        rep["report_only"] = "a page request failed (%s); results may be incomplete and --apply is disabled" % page_error
+        rep["report_only"] = "could not confirm a complete, consistent read (%s); --apply is disabled" % page_error
     return rep
 
 
