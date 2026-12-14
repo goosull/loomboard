@@ -27,6 +27,47 @@ class DriftTest(unittest.TestCase):
         self.assertEqual(ran, [["orca", "automations", "remove", "a1"],
                                ["orca", "automations", "edit", "a2", "--trigger", "FREQ=DAILY"]])
 
+    def test_fetch_has_no_scope_filter(self):
+        urls = []
+
+        class R:
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self): return b"[]"
+
+        orig = dc.urllib.request.urlopen
+        dc.urllib.request.urlopen = lambda u, timeout: urls.append(u) or R()
+        try:
+            dc.fetch_decisions("http://x/")
+        finally:
+            dc.urllib.request.urlopen = orig
+        self.assertEqual(urls, ["http://x/decisions"])
+
+    def test_ambiguous_and_conflicting_targets_are_not_applied(self):
+        dup = {"id": "z1", "name": "dup", "enabled": True, "rrule": None}
+        machines = {"local": [dup, dict(dup, id="z2")], "box": [dict(dup, id="z3")]}
+        decs = [{"id": 10, "status": "active", "expected_state": {"automation": "dup", "state": "removed"}},
+                {"id": 11, "status": "active", "expected_state": {"automation": "x", "state": "removed"}},
+                {"id": 12, "status": "active", "expected_state": {"automation": "x", "state": "enabled"}}]
+        machines["local"].append({"id": "x1", "name": "x", "enabled": True})
+        rep = dc.report(decs, machines)
+        self.assertEqual(rep["conflicts"], [{"automation": "x", "decision_ids": [11, 12]}])
+        self.assertEqual(len(rep["drift"]), 4)
+        ran = []
+        self.assertEqual(dc.apply_fixes(rep, {10: "active", 11: "active", 12: "active"},
+                                        run=lambda c, check: ran.append(c)), [])
+
+    def test_invalid_expected_state_and_cadence_only(self):
+        bad = [{"foo": 1}, {"automation": 5, "state": "removed"}, {"automation": "a", "state": "gone"},
+               "text", {"automation": "a"}]
+        decs = [{"id": i, "status": "active", "expected_state": b} for i, b in enumerate(bad)]
+        decs.append({"id": 9, "status": "active", "expected_state": {"automation": "sync", "cadence": "FREQ=DAILY"}})
+        rep = dc.report(decs, {"local": LOCAL})
+        self.assertEqual([i["decision_id"] for i in rep["invalid"]], [0, 1, 2, 3, 4])
+        self.assertEqual((rep["checked"], len(rep["drift"])), (1, 1))  # cadence drift reported
+        ran = []
+        self.assertEqual(dc.apply_fixes(rep, {9: "active"}, run=lambda c, check: ran.append(c)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

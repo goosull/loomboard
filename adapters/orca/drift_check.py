@@ -8,7 +8,7 @@ import argparse, json, os, subprocess, sys, urllib.request
 
 
 def fetch_decisions(base):
-    with urllib.request.urlopen(base.rstrip("/") + "/decisions?q=&scope=", timeout=30) as r:
+    with urllib.request.urlopen(base.rstrip("/") + "/decisions", timeout=30) as r:
         return [d for d in json.load(r) if d.get("expected_state")]
 
 
@@ -22,6 +22,19 @@ def list_automations(env=None):
     return json.loads(out)["result"]["automations"]
 
 
+def invalid_reason(exp):
+    if not isinstance(exp, dict):
+        return "expected_state is not an object"
+    if not isinstance(exp.get("automation"), str) or not exp["automation"]:
+        return "automation must be a non-empty string"
+    if exp.get("state") not in (None, "removed", "disabled", "enabled"):
+        return "unknown state"
+    if not isinstance(exp.get("cadence", ""), str):
+        return "cadence must be a string"
+    if not exp.get("state") and not exp.get("cadence"):
+        return "needs state or cadence"
+
+
 def compare(decision, machines):
     """machines: {machine: [automation, ...]}. Returns drift entries for one decision."""
     exp = decision["expected_state"]
@@ -30,6 +43,8 @@ def compare(decision, machines):
     drift = []
 
     def add(machine, actual, auto=None, fix=None):
+        if len(found) > 1:  # ambiguous target: report, never fix
+            fix = None
         drift.append({"decision_id": decision["id"], "automation": name, "expected": exp,
                       "actual": actual, "machine": machine, "_auto": auto, "_fix": fix})
 
@@ -47,20 +62,37 @@ def compare(decision, machines):
             if not a.get("enabled"):
                 add(m, "disabled", a)
     if state != "removed" and cadence:
-        for m, a in found:
+        for m, a in found:  # cadence without a state is report-only
             if (a.get("rrule") or "").lower() != cadence.lower():
-                add(m, "cadence " + str(a.get("rrule")), a, "cadence")
+                add(m, "cadence " + str(a.get("rrule")), a, "cadence" if state else None)
     return drift
 
 
 def report(decisions, machines):
-    drift, bad = [], set()
+    drift, bad, invalid, valid = [], set(), [], []
     for d in decisions:
+        why = invalid_reason(d["expected_state"])
+        if why:
+            invalid.append({"decision_id": d["id"], "reason": why})
+            continue
+        valid.append(d)
         found = compare(d, machines)
         drift += found
         if found:
             bad.add(d["id"])
-    return {"checked": len(decisions), "ok": len(decisions) - len(bad), "drift": drift}
+    wanted = {}
+    for d in valid:
+        if d.get("status") == "active":
+            e = d["expected_state"]
+            wanted.setdefault(e["automation"], {}).setdefault(
+                (e.get("state"), (e.get("cadence") or "").lower()), []).append(d["id"])
+    conflicts = [{"automation": n, "decision_ids": sorted(i for ids in w.values() for i in ids)}
+                 for n, w in wanted.items() if len(w) > 1]
+    for e in drift:
+        if any(c["automation"] == e["automation"] for c in conflicts):
+            e["_fix"] = None
+    return {"checked": len(valid), "ok": len(valid) - len(bad), "drift": drift,
+            "invalid": invalid, "conflicts": conflicts}
 
 
 def fix_command(entry):
