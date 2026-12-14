@@ -143,7 +143,7 @@ Issues and focused pull requests are welcome. Start with [CONTRIBUTING.md](CONTR
 Set `LOOMBOARD_SERVER_INSTRUCTIONS` to return an optional `instructions` string (at most 2000 characters) in the MCP `initialize` result, which clients can show to the connected agent. Unset or empty means no instructions are sent; a longer value stops startup with an error. For example:
 
 ```sh
-LOOMBOARD_SERVER_INSTRUCTIONS="This board is private to its owner. Write only short derived summaries and never paste raw content."
+LOOMBOARD_SERVER_INSTRUCTIONS="Write short summaries with source links and never raw content."
 ```
 
 Set `INGEST_PORT` to change the ingress port and `INGEST_BOARD_PORT` to match a customized `BOARD_PORT`. Both endpoints stay on loopback.
