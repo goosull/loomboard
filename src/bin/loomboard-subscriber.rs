@@ -288,18 +288,16 @@ async fn entry_poll(
             .map_err(|_| "cannot save cursor")?;
         }
     }
-    // Each recipient advances on its own: one that is busy or failing keeps its cursor and
-    // is skipped for the rest of the cycle, while the others keep paging.
-    let mut blocked = std::collections::HashSet::new();
-    loop {
-        let Some(min) = targets
-            .iter()
-            .filter(|(id, ..)| !blocked.contains(id))
-            .filter_map(|(id, ..)| cursor(id))
-            .min()
-        else {
-            break;
-        };
+    // Each recipient advances on its own. One that is busy or failing keeps its cursor, and
+    // one that was woken stops for this cycle (later matches wait for the next poll); both
+    // are settled, and the others keep paging.
+    let mut settled = std::collections::HashSet::new();
+    while let Some(min) = targets
+        .iter()
+        .filter(|(id, ..)| !settled.contains(id))
+        .filter_map(|(id, ..)| cursor(id))
+        .min()
+    {
         let mut page = url.clone();
         page.query_pairs_mut()
             .append_pair("after_id", &min.to_string());
@@ -308,7 +306,7 @@ async fn entry_poll(
             break;
         };
         for (id, wake, filter) in targets {
-            if blocked.contains(id) {
+            if settled.contains(id) {
                 continue;
             }
             let seen = cursor(id).unwrap_or(0);
@@ -317,16 +315,17 @@ async fn entry_poll(
                 .rev()
                 .take_while(|e| e["id"].as_i64().is_some_and(|n| n > seen))
                 .find(|e| filter.matches(id, e));
+            let mut woke = false;
             if let Some(entry) = newest {
                 match wake_entry(client, db, id, wake, entry, clock()?).await {
-                    Ok(true) => {}
+                    Ok(true) => woke = true,
                     Ok(false) => {
-                        blocked.insert(*id);
+                        settled.insert(*id);
                         continue;
                     }
                     Err(error) => {
                         eprintln!("{error}");
-                        blocked.insert(*id);
+                        settled.insert(*id);
                         continue;
                     }
                 }
@@ -336,6 +335,9 @@ async fn entry_poll(
                 params![id, last],
             )
             .map_err(|_| "cannot save cursor")?;
+            if woke {
+                settled.insert(*id);
+            }
         }
         if entries.len() < 200 {
             break;
