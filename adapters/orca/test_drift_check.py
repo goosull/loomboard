@@ -36,12 +36,20 @@ class DriftTest(unittest.TestCase):
             def read(self): return b"[]"
 
         orig = dc.urllib.request.urlopen
+        R.read = lambda self: b'[{"id":1,"expected_state":{}},{"id":2,"expected_state":null},{"id":3}]'
         dc.urllib.request.urlopen = lambda u, timeout: urls.append(u) or R()
         try:
-            dc.fetch_decisions("http://x/")
+            rows, full = dc.fetch_decisions("http://x/")
         finally:
             dc.urllib.request.urlopen = orig
         self.assertEqual(urls, ["http://x/decisions"])
+        self.assertEqual(([d["id"] for d in rows], full), ([1], False))  # {} kept, null dropped
+        R.read = lambda self: ("[" + ",".join('{"id":%d}' % i for i in range(dc.PAGE)) + "]").encode()
+        dc.urllib.request.urlopen = lambda u, timeout: R()
+        try:
+            self.assertEqual(dc.fetch_decisions("http://x"), ([], True))  # page size counted before filtering
+        finally:
+            dc.urllib.request.urlopen = orig
 
     def test_ambiguous_and_conflicting_targets_are_not_applied(self):
         dup = {"id": "z1", "name": "dup", "enabled": True, "rrule": None}
@@ -51,7 +59,7 @@ class DriftTest(unittest.TestCase):
                 {"id": 12, "status": "active", "expected_state": {"automation": "x", "state": "enabled"}}]
         machines["local"].append({"id": "x1", "name": "x", "enabled": True})
         rep = dc.report(decs, machines)
-        self.assertEqual(rep["conflicts"], [{"automation": "x", "decision_ids": [11, 12]}])
+        self.assertEqual(rep["conflicts"], [{"automation": "x1", "machine": "local", "decision_ids": [11, 12]}])
         self.assertEqual(len(rep["drift"]), 4)
         ran = []
         self.assertEqual(dc.apply_fixes(rep, {10: "active", 11: "active", 12: "active"},
@@ -67,6 +75,19 @@ class DriftTest(unittest.TestCase):
         self.assertEqual((rep["checked"], len(rep["drift"])), (1, 1))  # cadence drift reported
         ran = []
         self.assertEqual(dc.apply_fixes(rep, {9: "active"}, run=lambda c, check: ran.append(c)), [])
+
+    def test_conflict_by_target_and_full_page_report_only(self):
+        autos = {"local": [{"id": "e1", "name": "keep", "enabled": True, "rrule": None}]}
+        decs = [{"id": 20, "status": "active", "expected_state": {"automation": "keep", "state": "enabled"}},
+                {"id": 21, "status": "active", "expected_state": {"automation": "e1", "state": "removed"}}]
+        rep = dc.report(decs, autos)
+        self.assertEqual(rep["conflicts"], [{"automation": "e1", "machine": "local", "decision_ids": [20, 21]}])
+        status = {20: "active", 21: "active"}
+        self.assertEqual(dc.apply_fixes(rep, status, run=lambda c, check: self.fail("ran")), [])
+        rep = dc.report(decs[1:], autos, full_page=True)  # no conflict, but page was full
+        self.assertIn("report_only", rep)
+        self.assertEqual(len(rep["drift"]), 1)
+        self.assertEqual(dc.apply_fixes(rep, status, run=lambda c, check: self.fail("ran")), [])
 
 
 if __name__ == "__main__":

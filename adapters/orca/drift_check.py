@@ -7,9 +7,14 @@ status is exactly "active"; every command it runs is printed to stderr.
 import argparse, json, os, subprocess, sys, urllib.request
 
 
+PAGE = 50  # the board returns at most this many rows and has no paging yet
+
+
 def fetch_decisions(base):
+    """Returns (decisions with a non-null expected_state, whether the page was full)."""
     with urllib.request.urlopen(base.rstrip("/") + "/decisions", timeout=30) as r:
-        return [d for d in json.load(r) if d.get("expected_state")]
+        rows = json.load(r)
+    return [d for d in rows if d.get("expected_state") is not None], len(rows) >= PAGE
 
 
 def orca(args, env=None):
@@ -35,11 +40,15 @@ def invalid_reason(exp):
         return "needs state or cadence"
 
 
+def targets(name, machines):
+    return [(m, a) for m, autos in machines.items() for a in autos if name in (a.get("name"), a.get("id"))]
+
+
 def compare(decision, machines):
     """machines: {machine: [automation, ...]}. Returns drift entries for one decision."""
     exp = decision["expected_state"]
     name, state, cadence = exp["automation"], exp.get("state"), exp.get("cadence")
-    found = [(m, a) for m, autos in machines.items() for a in autos if name in (a.get("name"), a.get("id"))]
+    found = targets(name, machines)
     drift = []
 
     def add(machine, actual, auto=None, fix=None):
@@ -68,7 +77,7 @@ def compare(decision, machines):
     return drift
 
 
-def report(decisions, machines):
+def report(decisions, machines, full_page=False):
     drift, bad, invalid, valid = [], set(), [], []
     for d in decisions:
         why = invalid_reason(d["expected_state"])
@@ -80,19 +89,25 @@ def report(decisions, machines):
         drift += found
         if found:
             bad.add(d["id"])
-    wanted = {}
+    wanted = {}  # (machine, automation id) -> active decisions that target it, matching or not
     for d in valid:
         if d.get("status") == "active":
-            e = d["expected_state"]
-            wanted.setdefault(e["automation"], {}).setdefault(
-                (e.get("state"), (e.get("cadence") or "").lower()), []).append(d["id"])
-    conflicts = [{"automation": n, "decision_ids": sorted(i for ids in w.values() for i in ids)}
-                 for n, w in wanted.items() if len(w) > 1]
+            for m, a in targets(d["expected_state"]["automation"], machines):
+                wanted.setdefault((m, a.get("id")), []).append(d)
+    conflicts = []
+    for (m, aid), ds in wanted.items():
+        exps = [d["expected_state"] for d in ds]
+        if len({e.get("state") for e in exps if e.get("state")}) > 1 or \
+                len({e["cadence"].lower() for e in exps if e.get("cadence")}) > 1:
+            conflicts.append({"automation": aid, "machine": m, "decision_ids": sorted(d["id"] for d in ds)})
     for e in drift:
-        if any(c["automation"] == e["automation"] for c in conflicts):
+        if any(c["automation"] == (e["_auto"] or {}).get("id") and c["machine"] == e["machine"] for c in conflicts):
             e["_fix"] = None
-    return {"checked": len(valid), "ok": len(valid) - len(bad), "drift": drift,
-            "invalid": invalid, "conflicts": conflicts}
+    rep = {"checked": len(valid), "ok": len(valid) - len(bad), "drift": drift,
+           "invalid": invalid, "conflicts": conflicts}
+    if full_page:
+        rep["report_only"] = "board returned a full %d-row page; results may be incomplete and --apply is disabled until paging exists" % PAGE
+    return rep
 
 
 def fix_command(entry):
@@ -108,6 +123,8 @@ def fix_command(entry):
 
 def apply_fixes(rep, status_by_id, run=subprocess.run):
     applied = []
+    if rep.get("report_only"):
+        return applied
     for e in rep["drift"]:
         args = fix_command(e) if status_by_id.get(e["decision_id"]) == "active" else None
         env = None if e["machine"] in ("local", "all") else e["machine"]
@@ -124,11 +141,11 @@ def main():
     p.add_argument("--environment", action="append", default=[], help="another machine (repeatable)")
     p.add_argument("--apply", action="store_true", help="fix drift of active decisions (default: report only)")
     a = p.parse_args()
-    decisions = fetch_decisions(os.environ["LOOMBOARD_URL"])
+    decisions, full_page = fetch_decisions(os.environ["LOOMBOARD_URL"])
     machines = {"local": list_automations()}
     for env in a.environment:
         machines[env] = list_automations(env)
-    rep = report(decisions, machines)
+    rep = report(decisions, machines, full_page)
     applied = apply_fixes(rep, {d["id"]: d.get("status") for d in decisions}) if a.apply else []
     for e in rep["drift"]:
         e.pop("_auto"), e.pop("_fix")
