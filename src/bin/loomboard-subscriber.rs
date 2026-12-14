@@ -77,13 +77,18 @@ enum Wake {
 }
 
 async fn command(args: &[String]) -> Result<bool, &'static str> {
-    command_with_timeout(args, Duration::from_secs(10)).await
+    command_with_timeout(args, Duration::from_secs(10), &[]).await
 }
 
-async fn command_with_timeout(args: &[String], duration: Duration) -> Result<bool, &'static str> {
+async fn command_with_timeout(
+    args: &[String],
+    duration: Duration,
+    env: &[(&str, String)],
+) -> Result<bool, &'static str> {
     let mut process = tokio::process::Command::new(&args[0]);
     process
         .args(&args[1..])
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -188,7 +193,7 @@ async fn poll(
         }
         let now = clock()?;
         if reserve(db, recipient, id, now).map_err(|_| "cannot reserve wake")? {
-            fire(client, wake, serde_json::json!({"handoff_id": id})).await?;
+            fire(client, wake, serde_json::json!({"handoff_id": id}), &[]).await?;
         }
     }
     Ok(())
@@ -208,7 +213,13 @@ async fn is_ready(wake: &Wake) -> Result<bool, &'static str> {
     }
 }
 
-async fn fire(client: &Client, wake: &Wake, body: serde_json::Value) -> Result<(), &'static str> {
+/// `env` is passed to a wake command; a webhook receives `body`.
+async fn fire(
+    client: &Client,
+    wake: &Wake,
+    body: serde_json::Value,
+    env: &[(&str, String)],
+) -> Result<(), &'static str> {
     match wake {
         Wake::Webhook(webhook) => {
             client
@@ -221,7 +232,7 @@ async fn fire(client: &Client, wake: &Wake, body: serde_json::Value) -> Result<(
                 .map_err(|_| "wake request failed")?;
         }
         Wake::Command { wake, .. } => {
-            if !command(wake).await? {
+            if !command_with_timeout(wake, Duration::from_secs(10), env).await? {
                 return Err("wake command failed");
             }
         }
@@ -277,48 +288,89 @@ async fn entry_poll(
             .map_err(|_| "cannot save cursor")?;
         }
     }
-    let min = targets
-        .iter()
-        .filter_map(|(id, ..)| cursor(id))
-        .min()
-        .unwrap_or(0);
-    url.query_pairs_mut()
-        .append_pair("after_id", &min.to_string());
-    let entries = fetch_entries(client, url).await?;
-    let Some(last) = entries.last().and_then(|e| e["id"].as_i64()) else {
-        return Ok(());
-    };
-    for (id, wake, filter) in targets {
-        let seen = cursor(id).unwrap_or(0);
-        let newest = entries
+    // Each recipient advances on its own: one that is busy or failing keeps its cursor and
+    // is skipped for the rest of the cycle, while the others keep paging.
+    let mut blocked = std::collections::HashSet::new();
+    loop {
+        let Some(min) = targets
             .iter()
-            .rev()
-            .take_while(|e| e["id"].as_i64().is_some_and(|n| n > seen))
-            .find(|e| filter.matches(id, e));
-        if let Some(entry) = newest {
-            let key = format!("entry:{id}");
-            let now = clock()?;
-            if !is_ready(wake).await?
-                || !reserve(db, &key, &entry["id"].to_string(), now)
-                    .map_err(|_| "cannot reserve wake")?
-            {
+            .filter(|(id, ..)| !blocked.contains(id))
+            .filter_map(|(id, ..)| cursor(id))
+            .min()
+        else {
+            break;
+        };
+        let mut page = url.clone();
+        page.query_pairs_mut()
+            .append_pair("after_id", &min.to_string());
+        let entries = fetch_entries(client, page).await?;
+        let Some(last) = entries.last().and_then(|e| e["id"].as_i64()) else {
+            break;
+        };
+        for (id, wake, filter) in targets {
+            if blocked.contains(id) {
                 continue;
             }
-            let body = serde_json::json!({"entry_id": entry["id"], "topic": entry["topic"], "item": entry["item"], "actor": entry["actor"]});
-            if let Err(error) = fire(client, wake, body).await {
-                eprintln!("{error}");
-                continue;
+            let seen = cursor(id).unwrap_or(0);
+            let newest = entries
+                .iter()
+                .rev()
+                .take_while(|e| e["id"].as_i64().is_some_and(|n| n > seen))
+                .find(|e| filter.matches(id, e));
+            if let Some(entry) = newest {
+                match wake_entry(client, db, id, wake, entry, clock()?).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        blocked.insert(*id);
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        blocked.insert(*id);
+                        continue;
+                    }
+                }
             }
-            db.execute("DELETE FROM attempts WHERE recipient = ?1", [&key])
-                .map_err(|_| "cannot prune wake state")?;
+            db.execute(
+                "UPDATE cursors SET last_id = ?2 WHERE recipient = ?1 AND last_id < ?2",
+                params![id, last],
+            )
+            .map_err(|_| "cannot save cursor")?;
         }
-        db.execute(
-            "UPDATE cursors SET last_id = ?2 WHERE recipient = ?1",
-            params![id, last],
-        )
-        .map_err(|_| "cannot save cursor")?;
+        if entries.len() < 200 {
+            break;
+        }
     }
     Ok(())
+}
+
+/// Ok(false) means not ready or still cooling down; the caller keeps the cursor.
+async fn wake_entry(
+    client: &Client,
+    db: &Connection,
+    id: &str,
+    wake: &Wake,
+    entry: &serde_json::Value,
+    now: i64,
+) -> Result<bool, &'static str> {
+    let key = format!("entry:{id}");
+    if !is_ready(wake).await?
+        || !reserve(db, &key, &entry["id"].to_string(), now).map_err(|_| "cannot reserve wake")?
+    {
+        return Ok(false);
+    }
+    let body = serde_json::json!({"entry_id": entry["id"], "topic": entry["topic"], "item": entry["item"], "actor": entry["actor"]});
+    let text = |k: &str| entry[k].as_str().unwrap_or("").to_string();
+    let env = [
+        ("LOOMBOARD_ENTRY_ID", entry["id"].to_string()),
+        ("LOOMBOARD_TOPIC", text("topic")),
+        ("LOOMBOARD_ITEM", text("item")),
+        ("LOOMBOARD_ACTOR", text("actor")),
+    ];
+    fire(client, wake, body, &env).await?;
+    db.execute("DELETE FROM attempts WHERE recipient = ?1", [&key])
+        .map_err(|_| "cannot prune wake state")?;
+    Ok(true)
 }
 
 #[tokio::main]
@@ -648,7 +700,7 @@ mod tests {
             ready.to_string_lossy().into_owned(),
         ];
         assert_eq!(
-            command_with_timeout(&args, Duration::from_millis(100)).await,
+            command_with_timeout(&args, Duration::from_millis(100), &[]).await,
             Err("command timed out")
         );
         tokio::time::sleep(Duration::from_millis(1200)).await;
