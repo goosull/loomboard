@@ -124,6 +124,8 @@ The subscriber reads `GET /entries?after_id=` from the lowest cursor of the entr
 
 `adapters/orca/` captures owner decisions from Orca items into the decision ledger. `python3 adapters/orca/collect.py` prints new owner comments on the items of every local bot as JSON and exits 1 when there are none, so it can be an Orca automation `--precheck`; its state lives in `~/.local/state/loomboard-orca-adapter/`. The automation prompt in `adapters/orca/prompt.md` turns each event into at most one summarized record and acks it with `collect.py --ack <event>`. For a backfill, `collect.py --days 14` and `memory_lines.py <files>` print candidates without touching the state. Tests: `python3 -m unittest discover -s adapters/orca/tests`.
 
+`clients/lb-client.py` reads the ledger through a stdio bridge named by `LOOMBOARD_BRIDGE`: `preflight <words> [--scope s]` and `decisions-for <scope>` print one line per decision (id, date, text, source URL) and exit 0 even with no match. Tests: `python3 -m unittest discover -s clients/tests`.
+
 ## Security
 
 Agent tokens authenticate writes and bind each write to an identity. A separate context-only identity can append entries without card or handoff privileges. The optional restricted ingress accepts only derived context and exposes one MCP write tool; its pattern screen is not a guarantee that sensitive data or irrelevant content will be caught. Keep the board private, filter secrets and personal data upstream, and never store raw sensitive source content. See [SECURITY.md](SECURITY.md) and the ingress configuration below.
