@@ -229,6 +229,14 @@ async fn forward(c: &Config, req: Request) -> Response {
             out = out.header(name, value);
         }
     }
+    // MCP standard routing headers (Mcp-Method, Mcp-Name, Mcp-Param-*), which the
+    // gateway checks against the body for protocol versions that require them.
+    for (name, value) in &parts.headers {
+        let n = name.as_str();
+        if n == "mcp-method" || n == "mcp-name" || n.starts_with("mcp-param-") {
+            out = out.header(name, value);
+        }
+    }
     let Ok(r) = out.send().await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
@@ -362,10 +370,15 @@ mod tests {
             post(move |headers: axum::http::HeaderMap| {
                 let count = count.clone();
                 async move {
+                    let has = |n: &str| headers.contains_key(n);
                     if headers
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
                         == Some("Bearer internal")
+                        && has("mcp-method")
+                        && has("mcp-name")
+                        && has("mcp-param-region")
+                        && !has("x-unrelated")
                     {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         StatusCode::OK
@@ -413,6 +426,10 @@ mod tests {
                     .method("POST")
                     .uri("/mcp")
                     .header(header::AUTHORIZATION, "Bearer external")
+                    .header("mcp-method", "tools/call")
+                    .header("mcp-name", "write_context")
+                    .header("mcp-param-region", "x")
+                    .header("x-unrelated", "y")
                     .body(Body::empty())
                     .unwrap(),
             )
