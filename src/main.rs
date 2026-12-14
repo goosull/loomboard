@@ -796,7 +796,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(identities),
         ContextIdentities(Arc::new(context_identities)),
     );
-    let listener = tokio::net::TcpListener::bind("localhost:8787").await?;
+    let port = env::var("BOARD_PORT")
+        .unwrap_or_else(|_| "8787".into())
+        .parse::<u16>()?;
+    let listener = tokio::net::TcpListener::bind(("localhost", port)).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }

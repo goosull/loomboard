@@ -526,15 +526,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(5))
         .build()?;
+    let board_url = match env::var("INGEST_BOARD_PORT") {
+        Ok(value) => format!("http://localhost:{}/entries", value.parse::<u16>()?),
+        Err(env::VarError::NotPresent) => BOARD_URL.into(),
+        Err(error) => return Err(error.into()),
+    };
+    let port = env::var("INGEST_PORT")
+        .unwrap_or_else(|_| "8789".into())
+        .parse::<u16>()?;
     let gateway = Gateway {
         token: Arc::new(token),
         board_token: Arc::new(board_token),
-        board_url: BOARD_URL.into(),
+        board_url,
         source_rules: Arc::new(source_rules),
         client,
         rate: Arc::new(Mutex::new((Instant::now(), 0))),
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8789").await?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     axum::serve(listener, app(gateway)).await?;
     Ok(())
 }
