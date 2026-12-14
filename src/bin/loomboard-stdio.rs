@@ -108,6 +108,7 @@ impl ServerHandler for Bridge {
                 | "release_card"
                 | "create_handoff"
                 | "ack_handoff"
+                | "cancel_handoff"
         );
         self.upstream
             .call_tool(request)
