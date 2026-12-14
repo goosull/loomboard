@@ -391,8 +391,11 @@ async fn decisions(
 /// Decisions matching the words plus those for the scope, in one call.
 async fn preflight(
     State(db): State<Db>,
-    Query(filter): Query<DecisionQuery>,
+    Query(mut filter): Query<DecisionQuery>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    // A single capped check: paging applies only to the plain decisions read.
+    filter.limit = None;
+    filter.offset = None;
     find_decisions(db, filter, true)
 }
 
@@ -2152,6 +2155,7 @@ mod tests {
         assert_eq!(get("/decisions?q=db&include_superseded=true").await, [2, 1]);
         assert_eq!(get("/preflight?q=sqlite&scope=bot-b").await, [4, 3, 2]);
         assert_eq!(get("/preflight?scope=bot-a").await, [4, 2]);
+        assert_eq!(get("/preflight?scope=bot-a&limit=1&offset=1").await, [4, 2]);
         let supersede = Request::builder()
             .method("POST")
             .uri("/decisions/3/supersede")
