@@ -1,0 +1,20 @@
+# Record owner decisions on Loomboard
+
+Run `python3 <adapter folder>/collect.py`. It prints a JSON list of new owner comments on Orca items: `item`, `title`, `event`, `link`, `question` (the bot comment the owner answered, if any) and `text`. If it prints nothing, stop.
+
+For each event, write zero or one decision record:
+
+- Skip chit-chat, thanks, plain acknowledgements, questions the owner asks, image-only comments and replies that only make sense as a one-off nudge.
+- Keep decisions (a pick, an approval, a rejection), waits (the owner says to hold until someone or something) and instructions (a rule or direction for bots, projects or automations).
+- `text`: one short sentence that summarizes the decision in the owner's own language and terms. Read `question` for context. Never store the owner's raw text, quotes longer than a few words, secrets or personal data.
+- `tags`: two to five topic words from the item title, plus the kind: `decision`, `wait` or `instruction`.
+- `scope`: the bot or project names the decision applies to; an empty list when it applies everywhere.
+- `status`: `active`, or `waiting-on:<who>` for a wait.
+- `expected_state`: only when the decision adds, removes or changes an automation, for example `{"automation": "<name>", "state": "removed"}`, `{"automation": "<name>", "state": "enabled", "cadence": "every 30 min"}`.
+- `source_url`: the event's `link`. `dedupe_key`: the event's `event`.
+
+Before each write, call `search_decisions` with the record's key words. If an active decision on the same subject says something different and the new one replaces it, call `record_decision` with `supersedes_id` set to the old id, then `supersede_decision` with that id. Otherwise call `record_decision`.
+
+After an event is recorded or skipped, run `python3 <adapter folder>/collect.py --ack <event> [<event> ...]`. Do not ack an event whose write failed; it comes back on the next run.
+
+Do not create items, send messages or ask the owner anything. Finish with one line: events read, records written, records superseded, events skipped.
