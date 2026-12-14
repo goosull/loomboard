@@ -135,6 +135,14 @@ fn migrate_entries(db: &mut Connection) -> rusqlite::Result<()> {
     if !has_id {
         tx.execute_batch("CREATE TABLE entries_new(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL, item TEXT); INSERT INTO entries_new(id, actor, topic, content, created_at, item) SELECT rowid, actor, topic, content, created_at, item FROM entries; DROP TABLE entries; ALTER TABLE entries_new RENAME TO entries;")?;
     }
+    let has_recipient: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name = 'recipient')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_recipient {
+        tx.execute("ALTER TABLE entries ADD COLUMN recipient TEXT", [])?;
+    }
     tx.commit()
 }
 
@@ -169,6 +177,8 @@ struct Entry {
     topic: String,
     content: String,
     item: Option<String>,
+    /// Advisory addressee hint for subscribers; entries stay publicly readable.
+    to: Option<String>,
 }
 
 async fn add_entry(
@@ -194,8 +204,8 @@ fn insert_entry(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
     db.execute(
-        "INSERT INTO entries(actor, topic, content, item, created_at) VALUES (?1, ?2, ?3, ?4, unixepoch())",
-        params![actor, entry.topic, entry.content, entry.item],
+        "INSERT INTO entries(actor, topic, content, item, recipient, created_at) VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
+        params![actor, entry.topic, entry.content, entry.item, entry.to],
     )
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(db.last_insert_rowid())
@@ -206,6 +216,10 @@ struct EntryFilter {
     actor: Option<String>,
     topic: Option<String>,
     item: Option<String>,
+    /// Advisory addressee filter, exact match.
+    to: Option<String>,
+    /// Return entries with a larger id, oldest first.
+    after_id: Option<i64>,
     since: Option<i64>,
     until: Option<i64>,
     before_time: Option<i64>,
@@ -219,11 +233,22 @@ async fn entries(
     if filter.before_time.is_some() != filter.before_id.is_some() {
         return Err((StatusCode::BAD_REQUEST, "both cursor values are required"));
     }
+    if filter.after_id.is_some() && filter.before_id.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "after_id cannot be combined with before cursor",
+        ));
+    }
+    let order = if filter.after_id.is_some() {
+        "id ASC"
+    } else {
+        "created_at DESC, id DESC"
+    };
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let mut stmt = db.prepare("SELECT actor, topic, content, created_at, item, id FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) AND (?6 IS NULL OR (created_at, id) < (?6, ?7)) ORDER BY created_at DESC, id DESC LIMIT 200").map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-    let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until, filter.item, filter.before_time, filter.before_id], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?, "item": row.get::<_, Option<String>>(4)?, "id": row.get::<_, i64>(5)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let mut stmt = db.prepare(&format!("SELECT actor, topic, content, created_at, item, id, recipient FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) AND (?6 IS NULL OR (created_at, id) < (?6, ?7)) AND (?8 IS NULL OR recipient = ?8) AND (?9 IS NULL OR id > ?9) ORDER BY {order} LIMIT 200")).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until, filter.item, filter.before_time, filter.before_id, filter.to, filter.after_id], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?, "item": row.get::<_, Option<String>>(4)?, "id": row.get::<_, i64>(5)?, "to": row.get::<_, Option<String>>(6)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?))
@@ -891,7 +916,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_writes_use_request_identity_and_recipient() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
             db.clone(),
@@ -1113,7 +1138,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_exposes_board_read_tools() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT, body TEXT, updated_at INTEGER); INSERT INTO cards VALUES ('agent-a','{}',1); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','design','example',unixepoch(),'task-a')").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT, body TEXT, updated_at INTEGER); INSERT INTO cards VALUES ('agent-a','{}',1); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','design','example',unixepoch(),'task-a')").unwrap();
         let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
         let forbidden = router.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "localhost").header("origin", "https://untrusted.example").header("content-type", "application/json").header("accept", "application/json, text/event-stream").body(Body::from(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)).unwrap()).await.unwrap();
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
@@ -1235,6 +1260,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn entries_read_after_id_ascending_with_to_filter() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER); INSERT INTO entries VALUES ('agent-a','signal','one',unixepoch()), ('agent-a','signal','two',unixepoch()), ('agent-a','signal','three',unixepoch())").unwrap();
+        migrate_entries(&mut db).unwrap();
+        db.execute(
+            "UPDATE entries SET recipient='agent-b' WHERE content<>'two'",
+            [],
+        )
+        .unwrap();
+        let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        let read = |query: &'static str| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(Request::builder().uri(query).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let data: serde_json::Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap();
+                data.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["content"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            read("/entries?after_id=1&topic=signal").await,
+            ["two", "three"]
+        );
+        assert_eq!(
+            read("/entries?after_id=0&to=agent-b").await,
+            ["one", "three"]
+        );
+        assert_eq!(read("/entries?to=agent-b").await, ["three", "one"]);
+    }
+
+    #[tokio::test]
     async fn context_filters_select_actor_topic_and_time() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE entries(actor TEXT, topic TEXT, content TEXT, created_at INTEGER); INSERT INTO entries VALUES ('agent-a','design','selected',unixepoch()-20), ('agent-b','design','other',unixepoch()-20), ('agent-a','review','other',unixepoch()-20), ('agent-a','design','older',unixepoch()-40)").unwrap();
@@ -1267,7 +1332,7 @@ mod tests {
     #[tokio::test]
     async fn card_routes_use_authenticated_writer_and_preserve_response_shape() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER)").unwrap();
         let router = app(
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
@@ -1331,7 +1396,7 @@ mod tests {
     #[tokio::test]
     async fn signals_require_existing_context_and_preserve_legacy_reads() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES(1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
         db.execute("INSERT INTO handoffs(id,sender,recipient,content) VALUES('json-legacy','agent-a','agent-b',?1)", [r#"{"action":"Review","context_refs":[1]}"#]).unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
@@ -1498,7 +1563,7 @@ mod tests {
     #[tokio::test]
     async fn context_identity_can_write_only_context() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT)").unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT)").unwrap();
         let router = app_with_context(
             Arc::new(Mutex::new(db)),
             Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
@@ -1571,7 +1636,7 @@ mod tests {
     #[tokio::test]
     async fn board_view_renders_and_escapes_content() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO cards VALUES ('agent-a', '{\"state\":\"working\",\"last_step\":\"<script>alert(1)</script>\",\"next_step\":\"next\",\"eta\":\"<soon>\",\"blocker\":\"none\",\"links\":\"javascript:alert(1)\"}', unixepoch()); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES ('one','agent-a','agent-b','<unsafe>',NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO cards VALUES ('agent-a', '{\"state\":\"working\",\"last_step\":\"<script>alert(1)</script>\",\"next_step\":\"next\",\"eta\":\"<soon>\",\"blocker\":\"none\",\"links\":\"javascript:alert(1)\"}', unixepoch()); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES ('one','agent-a','agent-b','<unsafe>',NULL)").unwrap();
         let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
         let response = router
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -1634,7 +1699,7 @@ mod tests {
     #[tokio::test]
     async fn writer_identity_and_recipient_acknowledgement() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let identities = Arc::new(HashMap::from([
             ("agent-a".into(), "a".repeat(32)),
