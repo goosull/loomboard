@@ -281,34 +281,61 @@ fn iso_date(value: &str) -> bool {
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
-fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'static str> {
+/// Why `screen` rejected an entry: `error` is the stable code, `reason` names
+/// the source rule that failed when `error` is `invalid_source`.
+struct Reject {
+    error: &'static str,
+    reason: Option<&'static str>,
+}
+
+impl Reject {
+    fn new(error: &'static str) -> Self {
+        Self {
+            error,
+            reason: None,
+        }
+    }
+
+    fn source(reason: &'static str) -> Self {
+        Self {
+            error: "invalid_source",
+            reason: Some(reason),
+        }
+    }
+}
+
+fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, Reject> {
     if !matches!(entry.kind.as_str(), "summary" | "decision" | "action")
         || entry.summary.trim().is_empty()
         || entry.summary.len() > 600
         || entry.source_url.len() > 2048
     {
-        return Err("invalid_entry");
+        return Err(Reject::new("invalid_entry"));
     }
     if entry.source_url.to_lowercase().contains("%2e") {
-        return Err("invalid_source");
+        return Err(Reject::source("encoded_dot"));
     }
-    let url = reqwest::Url::parse(&entry.source_url).map_err(|_| "invalid_source")?;
+    let mut url =
+        reqwest::Url::parse(&entry.source_url).map_err(|_| Reject::source("unparseable"))?;
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
     {
-        return Err("invalid_source");
+        return Err(Reject::source("scheme_or_userinfo_or_fragment"));
+    }
+    if let Some(trimmed) = url.path().strip_suffix('/').map(str::to_owned) {
+        url.set_path(&trimmed);
     }
     let segments = url
         .path()
         .strip_prefix('/')
-        .ok_or("invalid_source")?
+        .ok_or(Reject::source("path"))?
         .split('/')
         .map(|segment| {
             let decoded = percent_encoding::percent_decode_str(segment)
                 .decode_utf8()
-                .map_err(|_| "invalid_source")?;
+                .map_err(|_| Reject::source("path"))?;
             let normalized: String = decoded.nfkc().collect();
             if normalized.is_empty()
                 || normalized.len() > 128
@@ -319,7 +346,7 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
                     .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 || credential_pattern(&normalized)
             {
-                return Err("invalid_source");
+                return Err(Reject::source("path"));
             }
             Ok(normalized)
         })
@@ -335,7 +362,7 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
             || credential_pattern(&value)
         {
-            return Err("invalid_source");
+            return Err(Reject::source("query"));
         }
         query.push((key.to_string(), value.to_string()));
     }
@@ -354,11 +381,11 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
             })
     });
     if !matched {
-        return Err("invalid_source");
+        return Err(Reject::source("no_matching_rule"));
     }
     let value: String = entry.summary.nfkc().collect::<String>().to_lowercase();
     if credential_pattern(&value) {
-        return Err("credential_pattern");
+        return Err(Reject::new("credential_pattern"));
     }
     if value.contains('@')
         || [
@@ -370,7 +397,7 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
         .iter()
         .any(|term| value.contains(term))
     {
-        return Err("personal_identifier");
+        return Err(Reject::new("personal_identifier"));
     }
     let date_filtered = value
         .split_whitespace()
@@ -391,7 +418,7 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
             digits = 0;
         }
         if digits >= 7 {
-            return Err("personal_identifier");
+            return Err(Reject::new("personal_identifier"));
         }
     }
     if value.chars().any(|ch| {
@@ -414,7 +441,7 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
                     | '>'
             )
     }) {
-        return Err("verbatim_pattern");
+        return Err(Reject::new("verbatim_pattern"));
     }
     if value
         .split(|c: char| {
@@ -426,7 +453,7 @@ fn screen(entry: &Context, rules: &[SourceRule]) -> Result<reqwest::Url, &'stati
                 && part.chars().any(|c| c.is_ascii_alphabetic())
         })
     {
-        return Err("opaque_value");
+        return Err(Reject::new("opaque_value"));
     }
     Ok(url)
 }
@@ -451,12 +478,19 @@ impl Ingest {
         &self,
         Parameters(entry): Parameters<Context>,
     ) -> Result<String, rmcp::ErrorData> {
-        let url = screen(&entry, &self.gateway.source_rules).map_err(|reason| {
+        let url = screen(&entry, &self.gateway.source_rules).map_err(|reject| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            eprintln!("{now} context_write rejected={reason}");
-            rmcp::ErrorData::invalid_params("entry rejected by screen", None)
+            eprintln!(
+                "{now} context_write rejected={} reason={}",
+                reject.error,
+                reject.reason.unwrap_or("-")
+            );
+            rmcp::ErrorData::invalid_params(
+                "entry rejected by screen",
+                Some(serde_json::json!({ "error": reject.error, "reason": reject.reason })),
+            )
         })?;
         let payload = BoardEntry {
             topic: entry.kind,
@@ -667,6 +701,28 @@ mod tests {
         ] {
             assert!(screen(&make("Review the change", source), &test_rules()).is_err());
         }
+    }
+
+    #[test]
+    fn screen_reports_source_reason_and_accepts_one_trailing_slash() {
+        let make = |source: &str| Context {
+            kind: "summary".into(),
+            summary: "Review the change".into(),
+            source_url: source.into(),
+        };
+        let reject = |source: &str| screen(&make(source), &test_rules()).err().unwrap();
+        let bad = reject("https://example.org/entry/Alice");
+        assert_eq!((bad.error, bad.reason), ("invalid_source", Some("path")));
+        let bad = reject("http://example.org/entry/a");
+        assert_eq!(bad.reason, Some("scheme_or_userinfo_or_fragment"));
+        let bad = reject("https://other.example/entry/a");
+        assert_eq!(bad.reason, Some("no_matching_rule"));
+        assert_eq!(reject("https://example.org/entry/a//").reason, Some("path"));
+        let url = screen(&make("https://example.org/entry/a/"), &test_rules()).ok();
+        assert_eq!(
+            url.map(|u| u.to_string()).as_deref(),
+            Some("https://example.org/entry/a")
+        );
     }
 
     #[tokio::test]
