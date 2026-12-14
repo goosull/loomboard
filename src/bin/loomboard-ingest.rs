@@ -711,7 +711,7 @@ mod tests {
             source_url: source.into(),
         };
         let reject = |source: &str| screen(&make(source), &test_rules()).err().unwrap();
-        let bad = reject("https://example.org/entry/Alice");
+        let bad = reject("https://example.org/entry/%40person");
         assert_eq!((bad.error, bad.reason), ("invalid_source", Some("path")));
         let bad = reject("http://example.org/entry/a");
         assert_eq!(bad.reason, Some("scheme_or_userinfo_or_fragment"));
