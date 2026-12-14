@@ -239,15 +239,15 @@ async fn entries(
             "after_id cannot be combined with before cursor",
         ));
     }
-    let order = if filter.after_id.is_some() {
-        "id ASC"
+    let (after, order) = if filter.after_id.is_some() {
+        ("id > ?9", "id ASC")
     } else {
-        "created_at DESC, id DESC"
+        ("?9 IS NULL", "created_at DESC, id DESC")
     };
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    let mut stmt = db.prepare(&format!("SELECT actor, topic, content, created_at, item, id, recipient FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) AND (?6 IS NULL OR (created_at, id) < (?6, ?7)) AND (?8 IS NULL OR recipient = ?8) AND (?9 IS NULL OR id > ?9) ORDER BY {order} LIMIT 200")).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let mut stmt = db.prepare(&format!("SELECT actor, topic, content, created_at, item, id, recipient FROM entries WHERE created_at >= unixepoch() - 7776000 AND (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR topic = ?2) AND (?3 IS NULL OR created_at >= ?3) AND (?4 IS NULL OR created_at < ?4) AND (?5 IS NULL OR item = ?5) AND (?6 IS NULL OR (created_at, id) < (?6, ?7)) AND (?8 IS NULL OR recipient = ?8) AND {after} ORDER BY {order} LIMIT 200")).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     let rows = stmt.query_map(params![filter.actor, filter.topic, filter.since, filter.until, filter.item, filter.before_time, filter.before_id, filter.to, filter.after_id], |row| Ok(serde_json::json!({"actor": row.get::<_, String>(0)?, "topic": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "created_at": row.get::<_, i64>(3)?, "item": row.get::<_, Option<String>>(4)?, "id": row.get::<_, i64>(5)?, "to": row.get::<_, Option<String>>(6)?}))).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
@@ -284,7 +284,7 @@ async fn get_entry(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
-    db.query_row("SELECT id, actor, topic, content, created_at, item FROM entries WHERE id=?1 AND (created_at >= unixepoch()-7776000 OR EXISTS (SELECT 1 FROM handoffs h, json_each(CASE WHEN json_valid(h.content) THEN h.content ELSE '{}' END, '$.context_refs') ref WHERE h.format='signal-v1' AND h.acknowledged_at IS NULL AND h.cancelled_at IS NULL AND ref.value=entries.id))", [id], |row| Ok(Json(serde_json::json!({"id":row.get::<_,i64>(0)?, "actor":row.get::<_,String>(1)?, "topic":row.get::<_,String>(2)?, "content":row.get::<_,String>(3)?, "created_at":row.get::<_,i64>(4)?, "item":row.get::<_,Option<String>>(5)?})))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown context entry"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
+    db.query_row("SELECT id, actor, topic, content, created_at, item, recipient FROM entries WHERE id=?1 AND (created_at >= unixepoch()-7776000 OR EXISTS (SELECT 1 FROM handoffs h, json_each(CASE WHEN json_valid(h.content) THEN h.content ELSE '{}' END, '$.context_refs') ref WHERE h.format='signal-v1' AND h.acknowledged_at IS NULL AND h.cancelled_at IS NULL AND ref.value=entries.id))", [id], |row| Ok(Json(serde_json::json!({"id":row.get::<_,i64>(0)?, "actor":row.get::<_,String>(1)?, "topic":row.get::<_,String>(2)?, "content":row.get::<_,String>(3)?, "created_at":row.get::<_,i64>(4)?, "item":row.get::<_,Option<String>>(5)?, "to":row.get::<_,Option<String>>(6)?})))).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, "unknown context entry"), _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error") })
 }
 
 async fn acknowledge(
@@ -1075,8 +1075,9 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_write_context_returns_id_usable_as_context_ref() {
-        let db = Connection::open_in_memory().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (7,'agent-a','old','old',unixepoch(),NULL)").unwrap();
+        migrate_entries(&mut db).unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
             db.clone(),
