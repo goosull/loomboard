@@ -287,15 +287,7 @@ fn insert_decision(
         }
     }
     if let Some(old) = d.supersedes_id {
-        let n = tx
-            .execute(
-                "UPDATE decisions SET status='superseded' WHERE id=?1",
-                [old],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err((StatusCode::NOT_FOUND, "unknown superseded decision"));
-        }
+        retire(&tx, old)?;
     }
     tx.execute(
         "INSERT INTO decisions(text, tags, scope, source_url, supersedes_id, status, expected_state, actor, dedupe_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -327,11 +319,30 @@ fn supersede_decision(
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    retire(&db, id)
+}
+
+/// Marks a decision superseded; a missing target is 404, an already superseded one 409.
+fn retire(db: &Connection, id: i64) -> Result<(), ApiError> {
     let n = db
-        .execute("UPDATE decisions SET status='superseded' WHERE id=?1", [id])
+        .execute(
+            "UPDATE decisions SET status='superseded' WHERE id=?1 AND status<>'superseded'",
+            [id],
+        )
         .map_err(db_err)?;
     if n == 0 {
-        return Err((StatusCode::NOT_FOUND, "unknown decision"));
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM decisions WHERE id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        return Err(if exists {
+            (StatusCode::CONFLICT, "decision already superseded")
+        } else {
+            (StatusCode::NOT_FOUND, "unknown decision")
+        });
     }
     Ok(())
 }
@@ -924,6 +935,37 @@ impl BoardMcp {
         serde_json::to_string(&result)
             .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
     }
+    #[tool(description = "Mark a decision superseded by ID")]
+    async fn supersede_decision(
+        &self,
+        Parameters(c): Parameters<ContextId>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        supersede(
+            State(self.db.clone()),
+            Extension(self.identities.clone()),
+            mcp_headers(&context),
+            Path(c.id),
+        )
+        .await
+        .map_err(mcp_write_error)?;
+        Ok("decision superseded".into())
+    }
+
+    #[tool(
+        description = "Before starting work: active and waiting decisions matching topic words (q) plus those for a scope, newest first"
+    )]
+    async fn preflight(
+        &self,
+        Parameters(filter): Parameters<DecisionQuery>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Json(result) = preflight(State(self.db.clone()), Query(filter))
+            .await
+            .map_err(mcp_write_error)?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
+
     #[tool(description = "Read current board cards")]
     async fn read_cards(&self) -> Result<String, rmcp::ErrorData> {
         let Json(result) = cards(State(self.db.clone()))
@@ -2115,5 +2157,14 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(get("/decisions?scope=bot-b").await, [4, 2]);
+        assert_eq!(
+            post(r#"{"text":"Second replacement","supersedes_id":1}"#).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post(r#"{"text":"Retry","supersedes_id":1,"dedupe_key":"k1"}"#).await,
+            created
+        );
+        assert_eq!(get("/decisions?q=Second").await, Vec::<i64>::new());
     }
 }

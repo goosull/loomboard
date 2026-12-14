@@ -104,6 +104,8 @@ impl ServerHandler for Bridge {
             request.name.as_ref(),
             "write_card"
                 | "write_context"
+                | "record_decision"
+                | "supersede_decision"
                 | "claim_card"
                 | "release_card"
                 | "create_handoff"
