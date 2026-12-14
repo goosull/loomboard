@@ -8,11 +8,13 @@ use axum::{
 };
 use rmcp::{
     handler::server::wrapper::Parameters,
-    schemars, tool, tool_router,
+    model::{Implementation, ServerCapabilities, ServerConfig},
+    schemars, tool, tool_handler, tool_router,
     transport::{
         streamable_http_server::session::never::NeverSessionManager, StreamableHttpServerConfig,
         StreamableHttpService,
     },
+    ServerHandler,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,6 +66,7 @@ struct Gateway {
     source_rules: Arc<Vec<SourceRule>>,
     client: reqwest::Client,
     rate: Arc<Mutex<(Instant, u32)>>,
+    instructions: Option<String>,
 }
 
 async fn protect(State(gateway): State<Gateway>, request: Request, next: Next) -> Response {
@@ -439,7 +442,7 @@ struct Ingest {
     gateway: Gateway,
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl Ingest {
     #[tool(
         description = "Append a short derived summary with its source link; never submit raw content or secrets"
@@ -493,6 +496,18 @@ impl Ingest {
     }
 }
 
+#[tool_handler]
+impl ServerHandler for Ingest {
+    fn get_info(&self) -> ServerConfig {
+        let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::from_build_env());
+        match &self.gateway.instructions {
+            Some(text) => config.with_instructions(text.clone()),
+            None => config,
+        }
+    }
+}
+
 fn app(gateway: Gateway) -> Router {
     let mcp_gateway = gateway.clone();
     let mut config = StreamableHttpServerConfig::default().enforce_origin_validation();
@@ -534,6 +549,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = env::var("INGEST_PORT")
         .unwrap_or_else(|_| "8789".into())
         .parse::<u16>()?;
+    let instructions = env::var("LOOMBOARD_SERVER_INSTRUCTIONS")
+        .ok()
+        .filter(|text| !text.is_empty());
+    if instructions
+        .as_ref()
+        .is_some_and(|t| t.chars().count() > 2000)
+    {
+        return Err("LOOMBOARD_SERVER_INSTRUCTIONS exceeds 2000 characters".into());
+    }
     let gateway = Gateway {
         token: Arc::new(token),
         board_token: Arc::new(board_token),
@@ -541,6 +565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         source_rules: Arc::new(source_rules),
         client,
         rate: Arc::new(Mutex::new((Instant::now(), 0))),
+        instructions,
     };
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     axum::serve(listener, app(gateway)).await?;
@@ -653,6 +678,7 @@ mod tests {
             source_rules: Arc::new(test_rules()),
             client: reqwest::Client::new(),
             rate: Arc::new(Mutex::new((Instant::now(), 0))),
+            instructions: None,
         };
         let router = app(gateway);
         let denied = router
@@ -687,6 +713,7 @@ mod tests {
             source_rules: Arc::new(test_rules()),
             client: reqwest::Client::new(),
             rate: Arc::new(Mutex::new((Instant::now(), MAX_PER_MINUTE))),
+            instructions: None,
         };
         let limited = app(exhausted)
             .oneshot(
@@ -726,6 +753,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_returns_configured_instructions_only_when_set() {
+        for configured in [Some("This board is private to its owner."), None] {
+            let router = app(Gateway {
+                token: Arc::new("a".repeat(32)),
+                board_token: Arc::new("b".repeat(32)),
+                board_url: BOARD_URL.into(),
+                source_rules: Arc::new(test_rules()),
+                client: reqwest::Client::new(),
+                rate: Arc::new(Mutex::new((Instant::now(), 0))),
+                instructions: configured.map(Into::into),
+            });
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "localhost")
+                        .header("authorization", format!("Bearer {}", "a".repeat(32)))
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["result"]["instructions"].as_str(), configured);
+        }
+    }
+
+    #[tokio::test]
     async fn write_context_forwards_a_derived_entry() {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let sender = Arc::new(Mutex::new(Some(tx)));
@@ -759,6 +821,7 @@ mod tests {
                 .build()
                 .unwrap(),
             rate: Arc::new(Mutex::new((Instant::now(), 0))),
+            instructions: None,
         };
         let ingest = Ingest { gateway };
         assert_eq!(
