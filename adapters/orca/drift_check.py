@@ -35,12 +35,12 @@ def fetch_decisions(base):
         if len(get_json(base + "/decisions?limit=1")) > 1:
             problem = "server ignores limit, so paging is unconfirmed"
         rows = read_pages(base)
-        if not problem:
+        if problem is None:
             again = read_pages(base)
             if sorted((d.get("id"), d.get("status")) for d in rows) != sorted((d.get("id"), d.get("status")) for d in again):
                 problem = "decisions changed between two reads"
     except (OSError, ValueError) as e:
-        problem = str(e)
+        problem = str(e) or type(e).__name__  # never empty: None alone means success
     return [d for d in rows if d.get("expected_state") is not None], problem
 
 
@@ -132,7 +132,7 @@ def report(decisions, machines, page_error=None):
             e["_fix"] = None
     rep = {"checked": len(valid), "ok": len(valid) - len(bad), "drift": drift,
            "invalid": invalid, "conflicts": conflicts}
-    if page_error:
+    if page_error is not None:
         rep["report_only"] = "could not confirm a complete, consistent read (%s); --apply is disabled" % page_error
     return rep
 
@@ -150,7 +150,7 @@ def fix_command(entry):
 
 def apply_fixes(rep, status_by_id, run=subprocess.run):
     applied = []
-    if rep.get("report_only"):
+    if rep.get("report_only") is not None:
         return applied
     for e in rep["drift"]:
         args = fix_command(e) if status_by_id.get(e["decision_id"]) == "active" else None

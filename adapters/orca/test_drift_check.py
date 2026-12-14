@@ -81,6 +81,25 @@ class DriftTest(unittest.TestCase):
         self.assertIn("changed between two reads", problem)
         self.assertIn("report_only", dc.report(rows, {"local": []}, problem))
 
+    def test_messageless_error_on_verification_read_blocks_apply(self):
+        decs = [{"id": 1, "status": "active", "expected_state": {"automation": "nightly", "state": "removed"}}]
+        calls = []
+
+        def urlopen(u, timeout):
+            calls.append(u)
+            if len(calls) > 2:  # probe, first read, then the verification read fails with OSError()
+                raise OSError()
+            return type("R", (), {"__enter__": lambda s: s, "__exit__": lambda s, *a: None,
+                                  "read": lambda s: json.dumps(decs if "offset" in u else decs[:1]).encode()})()
+
+        with mock.patch.object(dc.urllib.request, "urlopen", urlopen):
+            rows, problem = dc.fetch_decisions("http://x")
+        self.assertEqual((len(rows), problem), (1, "OSError"))
+        rep = dc.report(rows, {"local": LOCAL}, problem)
+        self.assertIn("report_only", rep)
+        self.assertEqual(len(rep["drift"]), 1)
+        self.assertEqual(dc.apply_fixes(rep, {1: "active"}, run=lambda c, check: self.fail("ran")), [])
+
     def test_failed_request_forces_report_only(self):
         def boom(u, timeout): raise OSError("down")
         with mock.patch.object(dc.urllib.request, "urlopen", boom):
