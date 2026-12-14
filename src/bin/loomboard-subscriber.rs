@@ -24,6 +24,48 @@ struct Recipient {
     webhook_url: Option<String>,
     ready_command: Option<Vec<String>>,
     wake_command: Option<Vec<String>>,
+    /// Optional entry-wake mode, in addition to handoff wakes.
+    entries: Option<EntryWake>,
+}
+
+/// Which board entries wake a recipient. With no filter nothing wakes.
+#[derive(Deserialize)]
+struct EntryWake {
+    #[serde(default)]
+    topics: Vec<String>,
+    #[serde(default)]
+    items: Vec<String>,
+    /// A role matches topic `signal:<role>`.
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    exclude_actors: Vec<String>,
+}
+
+impl EntryWake {
+    fn matches(&self, recipient: &str, entry: &serde_json::Value) -> bool {
+        let topic = entry["topic"].as_str().unwrap_or("");
+        let actor = entry["actor"].as_str().unwrap_or("");
+        if topic.starts_with("capture-")
+            || topic == "loomboard-work"
+            || self.exclude_actors.iter().any(|a| a == actor)
+        {
+            return false;
+        }
+        if entry["to"]
+            .as_str()
+            .is_some_and(|to| !to.is_empty() && to != recipient)
+        {
+            return false;
+        }
+        self.topics.iter().any(|t| t == topic)
+            || topic
+                .strip_prefix("signal:")
+                .is_some_and(|role| self.roles.iter().any(|r| r == role))
+            || entry["item"]
+                .as_str()
+                .is_some_and(|item| self.items.iter().any(|i| i == item))
+    }
 }
 
 enum Wake {
@@ -141,31 +183,140 @@ async fn poll(
     let pending_json = serde_json::to_string(&ids).map_err(|_| "invalid pending response")?;
     db.execute("DELETE FROM attempts WHERE recipient = ?1 AND handoff NOT IN (SELECT value FROM json_each(?2))", params![recipient, pending_json]).map_err(|_| "cannot prune wake state")?;
     if let Some(id) = ids.first() {
-        if let Wake::Command { ready, .. } = wake {
-            if !command(ready).await? {
-                return Ok(());
-            }
+        if !is_ready(wake).await? {
+            return Ok(());
         }
         let now = clock()?;
         if reserve(db, recipient, id, now).map_err(|_| "cannot reserve wake")? {
-            match wake {
-                Wake::Webhook(webhook) => {
-                    client
-                        .post(webhook.clone())
-                        .json(&serde_json::json!({"handoff_id": id}))
-                        .send()
-                        .await
-                        .map_err(|_| "wake request failed")?
-                        .error_for_status()
-                        .map_err(|_| "wake request failed")?;
-                }
-                Wake::Command { wake, .. } => {
-                    if !command(wake).await? {
-                        return Err("wake command failed");
-                    }
-                }
+            fire(client, wake, serde_json::json!({"handoff_id": id})).await?;
+        }
+    }
+    Ok(())
+}
+
+fn now_millis() -> Result<i64, &'static str> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock error")?
+        .as_millis() as i64)
+}
+
+async fn is_ready(wake: &Wake) -> Result<bool, &'static str> {
+    match wake {
+        Wake::Command { ready, .. } => command(ready).await,
+        Wake::Webhook(_) => Ok(true),
+    }
+}
+
+async fn fire(client: &Client, wake: &Wake, body: serde_json::Value) -> Result<(), &'static str> {
+    match wake {
+        Wake::Webhook(webhook) => {
+            client
+                .post(webhook.clone())
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| "wake request failed")?
+                .error_for_status()
+                .map_err(|_| "wake request failed")?;
+        }
+        Wake::Command { wake, .. } => {
+            if !command(wake).await? {
+                return Err("wake command failed");
             }
         }
+    }
+    Ok(())
+}
+
+async fn fetch_entries(client: &Client, url: Url) -> Result<Vec<serde_json::Value>, &'static str> {
+    client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "entries request failed")?
+        .error_for_status()
+        .map_err(|_| "entries request failed")?
+        .json()
+        .await
+        .map_err(|_| "invalid entries response")
+}
+
+/// One shared board read per cycle for all entry-mode recipients. Each recipient has a
+/// last-seen entry id; a cycle sends at most one wake per recipient, with ids only. The
+/// cursor moves only after a successful wake, so a failed wake retries after the cooldown.
+async fn entry_poll(
+    client: &Client,
+    db: &Connection,
+    board: &Url,
+    targets: &[(&str, &Wake, &EntryWake)],
+    clock: impl Fn() -> Result<i64, &'static str>,
+) -> Result<(), &'static str> {
+    let mut url = board.clone();
+    url.path_segments_mut()
+        .map_err(|_| "invalid board URL")?
+        .pop_if_empty()
+        .push("entries");
+    let cursor = |id: &str| -> Option<i64> {
+        db.query_row(
+            "SELECT last_id FROM cursors WHERE recipient = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .ok()
+    };
+    if targets.iter().any(|(id, ..)| cursor(id).is_none()) {
+        // New recipients start at the newest entry instead of replaying history.
+        let newest = fetch_entries(client, url.clone()).await?;
+        let newest = newest.first().and_then(|e| e["id"].as_i64()).unwrap_or(0);
+        for (id, ..) in targets {
+            db.execute(
+                "INSERT OR IGNORE INTO cursors(recipient, last_id) VALUES (?1, ?2)",
+                params![id, newest],
+            )
+            .map_err(|_| "cannot save cursor")?;
+        }
+    }
+    let min = targets
+        .iter()
+        .filter_map(|(id, ..)| cursor(id))
+        .min()
+        .unwrap_or(0);
+    url.query_pairs_mut()
+        .append_pair("after_id", &min.to_string());
+    let entries = fetch_entries(client, url).await?;
+    let Some(last) = entries.last().and_then(|e| e["id"].as_i64()) else {
+        return Ok(());
+    };
+    for (id, wake, filter) in targets {
+        let seen = cursor(id).unwrap_or(0);
+        let newest = entries
+            .iter()
+            .rev()
+            .take_while(|e| e["id"].as_i64().is_some_and(|n| n > seen))
+            .find(|e| filter.matches(id, e));
+        if let Some(entry) = newest {
+            let key = format!("entry:{id}");
+            let now = clock()?;
+            if !is_ready(wake).await?
+                || !reserve(db, &key, &entry["id"].to_string(), now)
+                    .map_err(|_| "cannot reserve wake")?
+            {
+                continue;
+            }
+            let body = serde_json::json!({"entry_id": entry["id"], "topic": entry["topic"], "item": entry["item"], "actor": entry["actor"]});
+            if let Err(error) = fire(client, wake, body).await {
+                eprintln!("{error}");
+                continue;
+            }
+            db.execute("DELETE FROM attempts WHERE recipient = ?1", [&key])
+                .map_err(|_| "cannot prune wake state")?;
+        }
+        db.execute(
+            "UPDATE cursors SET last_id = ?2 WHERE recipient = ?1",
+            params![id, last],
+        )
+        .map_err(|_| "cannot save cursor")?;
     }
     Ok(())
 }
@@ -199,14 +350,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => return Err("invalid wake configuration"),
             };
-            Ok((recipient.id, wake))
+            Ok((recipient.id, wake, recipient.entries))
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
     if recipients.is_empty() {
         return Err("no recipients configured".into());
     }
     let db = Connection::open(config.state_file).map_err(|_| "cannot open wake state")?;
-    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").map_err(|_| "cannot initialize wake state")?;
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS cursors(recipient TEXT PRIMARY KEY, last_id INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").map_err(|_| "cannot initialize wake state")?;
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -215,15 +366,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .map_err(|_| "cannot initialize HTTP client")?;
     loop {
-        for (recipient, wake) in &recipients {
-            if let Err(error) = poll(&client, &db, &board, recipient, wake, || {
-                Ok(SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| "clock error")?
-                    .as_millis() as i64)
-            })
-            .await
-            {
+        for (recipient, wake, _) in &recipients {
+            if let Err(error) = poll(&client, &db, &board, recipient, wake, now_millis).await {
+                eprintln!("{error}");
+            }
+        }
+        let targets: Vec<_> = recipients
+            .iter()
+            .filter_map(|(id, wake, entries)| Some((id.as_str(), wake, entries.as_ref()?)))
+            .collect();
+        if !targets.is_empty() {
+            if let Err(error) = entry_poll(&client, &db, &board, &targets, now_millis).await {
                 eprintln!("{error}");
             }
         }
@@ -246,6 +399,8 @@ mod tests {
     };
 
     type TestState = Arc<Mutex<(Vec<String>, Vec<String>)>>;
+    type TestEntries = Arc<Mutex<Vec<serde_json::Value>>>;
+    type TestHooks = Arc<Mutex<Vec<serde_json::Value>>>;
 
     #[tokio::test]
     async fn retries_wakes_and_serializes_each_recipient() {
@@ -352,6 +507,102 @@ mod tests {
             .query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn entry_wake_filters_coalesces_and_keeps_cursor_on_failure() {
+        let entries = Arc::new(Mutex::new(vec![
+            serde_json::json!({"id":1,"actor":"x","topic":"signal:engineer","item":null,"to":null}),
+        ]));
+        let hooks = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let app = Router::new()
+            .route(
+                "/entries",
+                get(
+                    |State(s): State<(TestEntries, TestHooks)>,
+                     axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        let all = s.0.lock().unwrap().clone();
+                        Json(match q.get("after_id") {
+                            Some(n) => all
+                                .into_iter()
+                                .filter(|e| e["id"].as_i64() > n.parse().ok())
+                                .collect::<Vec<_>>(),
+                            None => all.into_iter().rev().collect::<Vec<_>>(),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/hook",
+                post(
+                    |State(s): State<(TestEntries, TestHooks)>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        s.1.lock().unwrap().push(body);
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state((entries.clone(), hooks.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE cursors(recipient TEXT PRIMARY KEY, last_id INTEGER NOT NULL); CREATE TABLE attempts(recipient TEXT NOT NULL, handoff TEXT NOT NULL, next_attempt INTEGER NOT NULL, PRIMARY KEY(recipient, handoff));").unwrap();
+        let hook = Wake::Webhook(base.join("/hook").unwrap());
+        let filter = EntryWake {
+            topics: vec![],
+            items: vec![],
+            roles: vec!["engineer".into()],
+            exclude_actors: vec!["me".into()],
+        };
+        let targets = [("bot", &hook, &filter)];
+        let client = Client::new();
+        // First poll starts at the newest entry: history is not replayed.
+        entry_poll(&client, &db, &base, &targets, || Ok(100_000))
+            .await
+            .unwrap();
+        assert!(hooks.lock().unwrap().is_empty());
+        {
+            let mut e = entries.lock().unwrap();
+            e.push(serde_json::json!({"id":2,"actor":"x","topic":"signal:engineer","item":"a","to":null}));
+            e.push(serde_json::json!({"id":3,"actor":"me","topic":"signal:engineer","item":null,"to":null}));
+            e.push(serde_json::json!({"id":4,"actor":"x","topic":"signal:chief","item":null,"to":null}));
+            e.push(serde_json::json!({"id":5,"actor":"x","topic":"signal:engineer","item":"b","to":"other"}));
+            e.push(serde_json::json!({"id":6,"actor":"y","topic":"signal:engineer","item":"c","to":"bot"}));
+        }
+        entry_poll(&client, &db, &base, &targets, || Ok(101_000))
+            .await
+            .unwrap();
+        let sent = hooks.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            serde_json::json!({"entry_id":6,"topic":"signal:engineer","item":"c","actor":"y"})
+        );
+        entry_poll(&client, &db, &base, &targets, || Ok(102_000))
+            .await
+            .unwrap();
+        assert_eq!(hooks.lock().unwrap().len(), 1);
+        // A failed wake leaves the cursor in place.
+        let failing = Wake::Command {
+            ready: vec!["/usr/bin/true".into()],
+            wake: vec!["/usr/bin/false".into()],
+        };
+        entries.lock().unwrap().push(
+            serde_json::json!({"id":7,"actor":"y","topic":"signal:engineer","item":null,"to":null}),
+        );
+        entry_poll(&client, &db, &base, &[("bot", &failing, &filter)], || {
+            Ok(103_000)
+        })
+        .await
+        .unwrap();
+        let seen: i64 = db
+            .query_row("SELECT last_id FROM cursors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, 6);
         server.abort();
     }
 
