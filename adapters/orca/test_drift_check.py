@@ -1,4 +1,4 @@
-import os, sys, unittest
+import json, os, sys, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drift_check as dc
@@ -27,29 +27,36 @@ class DriftTest(unittest.TestCase):
         self.assertEqual(ran, [["orca", "automations", "remove", "a1"],
                                ["orca", "automations", "edit", "a2", "--trigger", "FREQ=DAILY"]])
 
-    def test_fetch_has_no_scope_filter(self):
-        urls = []
+    def test_fetch_reads_every_page(self):
+        urls, pages = [], [list(range(dc.PAGE)), [dc.PAGE, dc.PAGE + 1]]
 
         class R:
             def __enter__(self): return self
             def __exit__(self, *a): pass
-            def read(self): return b"[]"
+            def read(self): return json.dumps(
+                [{"id": i, "expected_state": {} if i == 3 else None if i % 2 else {"automation": "a"}} for i in pages.pop(0)]
+            ).encode()
 
         orig = dc.urllib.request.urlopen
-        R.read = lambda self: b'[{"id":1,"expected_state":{}},{"id":2,"expected_state":null},{"id":3}]'
         dc.urllib.request.urlopen = lambda u, timeout: urls.append(u) or R()
         try:
-            rows, full = dc.fetch_decisions("http://x/")
+            rows, err = dc.fetch_decisions("http://x/")
         finally:
             dc.urllib.request.urlopen = orig
-        self.assertEqual(urls, ["http://x/decisions"])
-        self.assertEqual(([d["id"] for d in rows], full), ([1], False))  # {} kept, null dropped
-        R.read = lambda self: ("[" + ",".join('{"id":%d}' % i for i in range(dc.PAGE)) + "]").encode()
-        dc.urllib.request.urlopen = lambda u, timeout: R()
+        self.assertEqual(urls, ["http://x/decisions?limit=200&offset=0", "http://x/decisions?limit=200&offset=200"])
+        self.assertIsNone(err)
+        # ids 0..201 across both pages: odd ids are null (dropped), except 3 which is {} (kept)
+        self.assertEqual(sorted(d["id"] for d in rows), sorted(set(range(0, 202, 2)) | {3}))
+
+    def test_failed_page_forces_report_only(self):
+        def boom(u, timeout): raise OSError("down")
+        orig = dc.urllib.request.urlopen
+        dc.urllib.request.urlopen = boom
         try:
-            self.assertEqual(dc.fetch_decisions("http://x"), ([], True))  # page size counted before filtering
+            rows, err = dc.fetch_decisions("http://x")
         finally:
             dc.urllib.request.urlopen = orig
+        self.assertEqual((rows, err), ([], "down"))
 
     def test_ambiguous_and_conflicting_targets_are_not_applied(self):
         dup = {"id": "z1", "name": "dup", "enabled": True, "rrule": None}
@@ -76,7 +83,7 @@ class DriftTest(unittest.TestCase):
         ran = []
         self.assertEqual(dc.apply_fixes(rep, {9: "active"}, run=lambda c, check: ran.append(c)), [])
 
-    def test_conflict_by_target_and_full_page_report_only(self):
+    def test_conflict_by_target_and_page_error_report_only(self):
         autos = {"local": [{"id": "e1", "name": "keep", "enabled": True, "rrule": None}]}
         decs = [{"id": 20, "status": "active", "expected_state": {"automation": "keep", "state": "enabled"}},
                 {"id": 21, "status": "active", "expected_state": {"automation": "e1", "state": "removed"}}]
@@ -84,7 +91,7 @@ class DriftTest(unittest.TestCase):
         self.assertEqual(rep["conflicts"], [{"automation": "e1", "machine": "local", "decision_ids": [20, 21]}])
         status = {20: "active", 21: "active"}
         self.assertEqual(dc.apply_fixes(rep, status, run=lambda c, check: self.fail("ran")), [])
-        rep = dc.report(decs[1:], autos, full_page=True)  # no conflict, but page was full
+        rep = dc.report(decs[1:], autos, page_error="down")  # no conflict, but a page failed
         self.assertIn("report_only", rep)
         self.assertEqual(len(rep["drift"]), 1)
         self.assertEqual(dc.apply_fixes(rep, status, run=lambda c, check: self.fail("ran")), [])

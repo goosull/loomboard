@@ -7,14 +7,25 @@ status is exactly "active"; every command it runs is printed to stderr.
 import argparse, json, os, subprocess, sys, urllib.request
 
 
-PAGE = 50  # the board returns at most this many rows and has no paging yet
+PAGE = 200  # the board's maximum page size (limit)
 
 
 def fetch_decisions(base):
-    """Returns (decisions with a non-null expected_state, whether the page was full)."""
-    with urllib.request.urlopen(base.rstrip("/") + "/decisions", timeout=30) as r:
-        rows = json.load(r)
-    return [d for d in rows if d.get("expected_state") is not None], len(rows) >= PAGE
+    """Reads every page. Returns (decisions with a non-null expected_state, error or None).
+
+    A failed page request stops the read and returns the error, so the report is partial."""
+    rows, offset = [], 0
+    while True:
+        url = "%s/decisions?limit=%d&offset=%d" % (base.rstrip("/"), PAGE, offset)
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                page = json.load(r)
+        except (OSError, ValueError) as e:
+            return [d for d in rows if d.get("expected_state") is not None], str(e)
+        rows += page
+        if len(page) < PAGE:
+            return [d for d in rows if d.get("expected_state") is not None], None
+        offset += PAGE
 
 
 def orca(args, env=None):
@@ -77,7 +88,7 @@ def compare(decision, machines):
     return drift
 
 
-def report(decisions, machines, full_page=False):
+def report(decisions, machines, page_error=None):
     drift, bad, invalid, valid = [], set(), [], []
     for d in decisions:
         why = invalid_reason(d["expected_state"])
@@ -105,8 +116,8 @@ def report(decisions, machines, full_page=False):
             e["_fix"] = None
     rep = {"checked": len(valid), "ok": len(valid) - len(bad), "drift": drift,
            "invalid": invalid, "conflicts": conflicts}
-    if full_page:
-        rep["report_only"] = "board returned a full %d-row page; results may be incomplete and --apply is disabled until paging exists" % PAGE
+    if page_error:
+        rep["report_only"] = "a page request failed (%s); results may be incomplete and --apply is disabled" % page_error
     return rep
 
 
@@ -141,11 +152,11 @@ def main():
     p.add_argument("--environment", action="append", default=[], help="another machine (repeatable)")
     p.add_argument("--apply", action="store_true", help="fix drift of active decisions (default: report only)")
     a = p.parse_args()
-    decisions, full_page = fetch_decisions(os.environ["LOOMBOARD_URL"])
+    decisions, page_error = fetch_decisions(os.environ["LOOMBOARD_URL"])
     machines = {"local": list_automations()}
     for env in a.environment:
         machines[env] = list_automations(env)
-    rep = report(decisions, machines, full_page)
+    rep = report(decisions, machines, page_error)
     applied = apply_fixes(rep, {d["id"]: d.get("status") for d in decisions}) if a.apply else []
     for e in rep["drift"]:
         e.pop("_auto"), e.pop("_fix")
