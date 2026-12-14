@@ -211,6 +211,222 @@ fn insert_entry(
     Ok(db.last_insert_rowid())
 }
 
+const DECISIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, tags TEXT, scope TEXT, source_url TEXT, supersedes_id INTEGER, status TEXT NOT NULL DEFAULT 'active', expected_state TEXT, actor TEXT, dedupe_key TEXT UNIQUE, created_at INTEGER NOT NULL DEFAULT (unixepoch()));";
+
+fn db_err<E>(_: E) -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, "database error")
+}
+
+/// A durable decision or wait. Summaries and links only; decisions never expire.
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct Decision {
+    /// Short summary, at most 500 characters.
+    text: String,
+    tags: Option<Vec<String>>,
+    /// Bot or project names this applies to; empty means global.
+    scope: Option<Vec<String>>,
+    source_url: Option<String>,
+    /// Marks this earlier decision as superseded.
+    supersedes_id: Option<i64>,
+    /// `active` (default) or `waiting-on:<who>`.
+    status: Option<String>,
+    /// Free-form JSON describing the state this decision expects.
+    expected_state: Option<serde_json::Value>,
+    /// Optional idempotency key: a repeat call returns the existing decision's id.
+    dedupe_key: Option<String>,
+}
+
+fn list_ok(items: &[String]) -> bool {
+    items.len() <= 20
+        && items
+            .iter()
+            .all(|s| !s.is_empty() && s.chars().count() <= 64)
+}
+
+fn insert_decision(
+    db: Db,
+    identities: Identities,
+    headers: HeaderMap,
+    d: Decision,
+) -> Result<i64, ApiError> {
+    let actor = actor(&headers, &identities)?;
+    let status = d.status.unwrap_or_else(|| "active".into());
+    let tags = d.tags.unwrap_or_default();
+    let scope = d.scope.unwrap_or_default();
+    let expected = d.expected_state.map(|v| v.to_string());
+    if d.text.trim().is_empty()
+        || d.text.chars().count() > 500
+        || !list_ok(&tags)
+        || !list_ok(&scope)
+        || d.source_url
+            .as_ref()
+            .is_some_and(|u| u.chars().count() > 500)
+        || expected.as_ref().is_some_and(|e| e.chars().count() > 2000)
+        || d.dedupe_key
+            .as_ref()
+            .is_some_and(|k| k.is_empty() || k.chars().count() > 128)
+        || !(status == "active"
+            || status
+                .strip_prefix("waiting-on:")
+                .is_some_and(|who| !who.is_empty() && who.chars().count() <= 64))
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid decision"));
+    }
+    let mut db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let tx = db.transaction().map_err(db_err)?;
+    if let Some(key) = &d.dedupe_key {
+        let existing = tx.query_row("SELECT id FROM decisions WHERE dedupe_key=?1", [key], |r| {
+            r.get(0)
+        });
+        match existing {
+            Ok(id) => return Ok(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(db_err(e)),
+        }
+    }
+    if let Some(old) = d.supersedes_id {
+        let n = tx
+            .execute(
+                "UPDATE decisions SET status='superseded' WHERE id=?1",
+                [old],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err((StatusCode::NOT_FOUND, "unknown superseded decision"));
+        }
+    }
+    tx.execute(
+        "INSERT INTO decisions(text, tags, scope, source_url, supersedes_id, status, expected_state, actor, dedupe_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![d.text.trim(), serde_json::json!(tags).to_string(), serde_json::json!(scope).to_string(), d.source_url, d.supersedes_id, status, expected, actor, d.dedupe_key],
+    )
+    .map_err(db_err)?;
+    let id = tx.last_insert_rowid();
+    tx.commit().map_err(db_err)?;
+    Ok(id)
+}
+
+async fn add_decision(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Json(d): Json<Decision>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let id = insert_decision(db, identities, headers, d)?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+fn supersede_decision(
+    db: &Db,
+    identities: &Identities,
+    headers: &HeaderMap,
+    id: i64,
+) -> Result<(), ApiError> {
+    actor(headers, identities)?;
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let n = db
+        .execute("UPDATE decisions SET status='superseded' WHERE id=?1", [id])
+        .map_err(db_err)?;
+    if n == 0 {
+        return Err((StatusCode::NOT_FOUND, "unknown decision"));
+    }
+    Ok(())
+}
+
+async fn supersede(
+    State(db): State<Db>,
+    Extension(identities): Extension<Identities>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    supersede_decision(&db, &identities, &headers, id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Default, Deserialize, schemars::JsonSchema)]
+struct DecisionQuery {
+    /// Space-separated words, all matched case-insensitively against text and tags.
+    q: Option<String>,
+    /// Bot or project name; also returns global (empty scope) decisions.
+    scope: Option<String>,
+    /// Include superseded decisions (default false).
+    include_superseded: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ScopeName {
+    scope: String,
+}
+
+fn json_col(raw: Option<String>) -> serde_json::Value {
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+async fn decisions(
+    State(db): State<Db>,
+    Query(filter): Query<DecisionQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    find_decisions(db, filter, false)
+}
+
+/// Decisions matching the words plus those for the scope, in one call.
+async fn preflight(
+    State(db): State<Db>,
+    Query(filter): Query<DecisionQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    find_decisions(db, filter, true)
+}
+
+fn find_decisions(
+    db: Db,
+    filter: DecisionQuery,
+    either: bool,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let mut sql = String::from("SELECT id, text, tags, scope, source_url, supersedes_id, status, expected_state, actor, created_at FROM decisions WHERE 1=1");
+    let mut args: Vec<String> = Vec::new();
+    if filter.include_superseded != Some(true) {
+        sql.push_str(" AND status<>'superseded'");
+    }
+    let mut words = Vec::new();
+    for word in filter.q.as_deref().unwrap_or_default().split_whitespace() {
+        let like = word
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        args.push(format!("%{like}%"));
+        let n = args.len();
+        words.push(format!(
+            "(text LIKE ?{n} ESCAPE '\\' OR COALESCE(tags,'') LIKE ?{n} ESCAPE '\\')"
+        ));
+    }
+    let words = (!words.is_empty()).then(|| format!("({})", words.join(" AND ")));
+    let scoped = filter.scope.map(|scope| {
+        args.push(scope);
+        format!("(COALESCE(json_array_length(scope),0)=0 OR EXISTS (SELECT 1 FROM json_each(scope) WHERE value=?{}))", args.len())
+    });
+    let limit = if scoped.is_some() && !either { 100 } else { 50 };
+    let glue = if either { " OR " } else { " AND " };
+    let conds: Vec<String> = words.into_iter().chain(scoped).collect();
+    if !conds.is_empty() {
+        sql.push_str(&format!(" AND ({})", conds.join(glue)));
+    }
+    sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit}"));
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let mut stmt = db.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), |row| {
+            Ok(serde_json::json!({"id":row.get::<_,i64>(0)?, "text":row.get::<_,String>(1)?, "tags":json_col(row.get(2)?), "scope":json_col(row.get(3)?), "source_url":row.get::<_,Option<String>>(4)?, "supersedes_id":row.get::<_,Option<i64>>(5)?, "status":row.get::<_,String>(6)?, "expected_state":json_col(row.get(7)?), "actor":row.get::<_,Option<String>>(8)?, "created_at":row.get::<_,i64>(9)?}))
+        })
+        .map_err(db_err)?;
+    Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?))
+}
+
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 struct EntryFilter {
     actor: Option<String>,
@@ -659,6 +875,55 @@ impl BoardMcp {
         .map_err(mcp_write_error)?;
         Ok("handoff acknowledged".into())
     }
+    #[tool(
+        description = "Record a durable decision or wait (status waiting-on:<who>); supersedes_id retires an earlier one"
+    )]
+    async fn record_decision(
+        &self,
+        Parameters(d): Parameters<Decision>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let id = insert_decision(
+            self.db.clone(),
+            self.identities.clone(),
+            mcp_headers(&context),
+            d,
+        )
+        .map_err(mcp_write_error)?;
+        Ok(format!("decision saved: {id}"))
+    }
+
+    #[tool(
+        description = "Search active and waiting decisions by space-separated words in text and tags, newest first"
+    )]
+    async fn search_decisions(
+        &self,
+        Parameters(filter): Parameters<DecisionQuery>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Json(result) = decisions(State(self.db.clone()), Query(filter))
+            .await
+            .map_err(mcp_write_error)?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
+
+    #[tool(
+        description = "List active and waiting decisions for a bot or project, plus global ones"
+    )]
+    async fn decisions_for_scope(
+        &self,
+        Parameters(s): Parameters<ScopeName>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let filter = DecisionQuery {
+            scope: Some(s.scope),
+            ..Default::default()
+        };
+        let Json(result) = decisions(State(self.db.clone()), Query(filter))
+            .await
+            .map_err(mcp_write_error)?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
     #[tool(description = "Read current board cards")]
     async fn read_cards(&self) -> Result<String, rmcp::ErrorData> {
         let Json(result) = cards(State(self.db.clone()))
@@ -736,6 +1001,9 @@ fn app_with_context(
         .route("/cards/{card}/claim", post(claim_card).delete(release_card))
         .route("/entries", get(entries).post(add_entry))
         .route("/entries/{id}", get(get_entry))
+        .route("/decisions", get(decisions).post(add_decision))
+        .route("/decisions/{id}/supersede", post(supersede))
+        .route("/preflight", get(preflight))
         .route("/handoffs", post(handoff))
         .route("/handoffs/{id}", get(get_handoff))
         .route("/handoffs/{id}/ack", post(acknowledge))
@@ -804,6 +1072,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL);",
     )?;
+    db.execute_batch(DECISIONS_SCHEMA)?;
     migrate_entries(&mut db)?;
     migrate_handoffs(&mut db)?;
     let pin_pending = match env::var("BOARD_PIN_PENDING_CONTEXT") {
@@ -1759,5 +2028,92 @@ mod tests {
             .unwrap(),
             StatusCode::NO_CONTENT
         );
+    }
+
+    #[tokio::test]
+    async fn decisions_supersede_and_filter_by_scope() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(DECISIONS_SCHEMA).unwrap();
+        let router = app(
+            Arc::new(Mutex::new(db)),
+            Arc::new(HashMap::from([("agent-a".into(), "a".repeat(32))])),
+        );
+        let post = |body: &'static str| {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/decisions")
+                .header("authorization", format!("Bearer {}", "a".repeat(32)))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let router = router.clone();
+            async move { router.oneshot(request).await.unwrap().status() }
+        };
+        let get = |uri: &'static str| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let rows: Vec<serde_json::Value> = serde_json::from_slice(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap();
+                rows.iter()
+                    .map(|r| r["id"].as_i64().unwrap())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let created = StatusCode::CREATED;
+        assert_eq!(
+            post(r#"{"text":"Use Postgres","tags":["db"],"scope":["bot-a"]}"#).await,
+            created
+        );
+        assert_eq!(
+            post(r#"{"text":"Use SQLite","tags":["db"],"supersedes_id":1}"#).await,
+            created
+        );
+        assert_eq!(
+            post(r#"{"text":"Wait for review","status":"waiting-on:bot-b","scope":["bot-b"]}"#)
+                .await,
+            created
+        );
+        assert_eq!(post(r#"{"text":" "}"#).await, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            post(r#"{"text":"x","supersedes_id":99}"#).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(r#"{"text":"데이터베이스는 SQLite 사용","tags":["결정"],"dedupe_key":"k1"}"#)
+                .await,
+            created
+        );
+        assert_eq!(
+            post(r#"{"text":"duplicate","dedupe_key":"k1","supersedes_id":2}"#).await,
+            created
+        );
+        assert_eq!(
+            get("/decisions?q=%EB%8D%B0%EC%9D%B4%ED%84%B0%20%EA%B2%B0%EC%A0%95").await,
+            [4]
+        );
+        assert_eq!(get("/decisions?q=duplicate").await, Vec::<i64>::new());
+        assert_eq!(get("/decisions?q=DB%20sqlite").await, [2]);
+        assert_eq!(get("/decisions?scope=bot-a").await, [4, 2]);
+        assert_eq!(get("/decisions?scope=bot-b").await, [4, 3, 2]);
+        assert_eq!(get("/decisions?q=db&include_superseded=true").await, [2, 1]);
+        assert_eq!(get("/preflight?q=sqlite&scope=bot-b").await, [4, 3, 2]);
+        assert_eq!(get("/preflight?scope=bot-a").await, [4, 2]);
+        let supersede = Request::builder()
+            .method("POST")
+            .uri("/decisions/3/supersede")
+            .header("authorization", format!("Bearer {}", "a".repeat(32)))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(supersede).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(get("/decisions?scope=bot-b").await, [4, 2]);
     }
 }
