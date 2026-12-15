@@ -22,24 +22,31 @@ class Bridge:
     def __init__(self, command, timeout):
         self.deadline = time.monotonic() + timeout
         self.buf = b""
-        self.p = subprocess.Popen([command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.p = subprocess.Popen([command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, bufsize=0)
+        os.set_blocking(self.p.stdin.fileno(), False)
         self.rid = 0
-        try:
-            self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
-                                    "clientInfo": {"name": "lb-client", "version": "1"}})
-            self.rpc("notifications/initialized", notify=True)
-        except BaseException:
-            self.close()
-            raise
+
+    def wait(self, read):
+        left = self.deadline - time.monotonic()
+        ready = select.select([self.p.stdout] if read else [], [] if read else [self.p.stdin], [], max(left, 0))
+        if left <= 0 or not any(ready):
+            raise Unavailable
+
+    def write(self, data):
+        while data:
+            self.wait(read=False)
+            try:
+                data = data[os.write(self.p.stdin.fileno(), data):]
+            except BlockingIOError:
+                continue
 
     def readline(self):
         while b"\n" not in self.buf:
-            left = self.deadline - time.monotonic()
-            if left <= 0 or not select.select([self.p.stdout], [], [], left)[0]:
-                raise Unavailable("timeout")
+            self.wait(read=True)
             chunk = os.read(self.p.stdout.fileno(), 65536)
             if not chunk:
-                raise Unavailable("bridge closed")
+                raise Unavailable
             self.buf += chunk
         line, self.buf = self.buf.split(b"\n", 1)
         return line
@@ -51,38 +58,51 @@ class Bridge:
         if not notify:
             self.rid += 1
             msg["id"] = self.rid
-        self.p.stdin.write((json.dumps(msg) + "\n").encode())
-        self.p.stdin.flush()
+        self.write((json.dumps(msg) + "\n").encode())
         if notify:
             return None
         while True:
             r = json.loads(self.readline())
-            if r.get("id") == self.rid:
+            if isinstance(r, dict) and r.get("id") == self.rid:
                 return r
 
     def call(self, name, args):
-        r = self.rpc("tools/call", {"name": name, "arguments": args})
-        if "error" in r:
-            raise Unavailable(f"{name}: {r['error'].get('message')}")
-        res = r.get("result", {})
-        text = "".join(c.get("text", "") for c in res.get("content", []))
-        if res.get("isError"):
-            raise Unavailable(f"{name}: {text}")
-        return text
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                "clientInfo": {"name": "lb-client", "version": "1"}})
+        self.rpc("notifications/initialized", notify=True)
+        res = self.rpc("tools/call", {"name": name, "arguments": args}).get("result")
+        if not isinstance(res, dict) or res.get("isError"):
+            raise Unavailable
+        return "".join(c.get("text", "") for c in res.get("content", []))
 
     def close(self):
+        self.p.stdin.close()
         try:
-            self.p.stdin.close()
             self.p.wait(timeout=1)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
             self.p.kill()
             self.p.wait()
 
 
-def lines(rows):
-    for d in rows:
-        day = datetime.datetime.fromtimestamp(d["created_at"], datetime.UTC).strftime("%Y-%m-%d")
-        print(f"{d['id']}\t{day}\t{d['text']}\t{d.get('source_url') or ''}")
+def line(d):
+    if not isinstance(d["id"], int) or not isinstance(d["created_at"], int) or not isinstance(d["text"], str):
+        raise TypeError
+    source = d.get("source_url") or ""
+    if not isinstance(source, str):
+        raise TypeError
+    day = datetime.datetime.fromtimestamp(d["created_at"], datetime.UTC).strftime("%Y-%m-%d")
+    return f"{d['id']}\t{day}\t{d['text']}\t{source}\n"
+
+
+def lookup(tool, args):
+    b = Bridge(os.environ["LOOMBOARD_BRIDGE"], float(os.environ.get("LOOMBOARD_TIMEOUT", "5")))
+    try:
+        rows = json.loads(b.call(tool, args))
+    finally:
+        b.close()
+    if not isinstance(rows, list):
+        raise TypeError
+    return "".join(line(d) for d in rows)
 
 
 def main():
@@ -100,19 +120,11 @@ def main():
     else:
         raise SystemExit(__doc__)
     try:
-        rows = lookup(tool, args)
-    except (KeyError, OSError, ValueError, Unavailable) as e:
-        print(f"lb-client: ledger unavailable ({type(e).__name__}: {e}), no decisions shown", file=sys.stderr)
+        out = lookup(tool, args)
+    except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError, Unavailable):
+        print("lb-client: ledger unavailable, no decisions shown", file=sys.stderr)
         return
-    lines(rows)
-
-
-def lookup(tool, args):
-    b = Bridge(os.environ["LOOMBOARD_BRIDGE"], float(os.environ.get("LOOMBOARD_TIMEOUT", "5")))
-    try:
-        return json.loads(b.call(tool, args))
-    finally:
-        b.close()
+    sys.stdout.write(out)
 
 
 if __name__ == "__main__":

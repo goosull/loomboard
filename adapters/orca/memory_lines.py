@@ -1,19 +1,21 @@
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
 from scrub import scrub
 
+MARKER = re.compile(r"^(?:[-*]\s*)?(?:\d{4}-\d{2}-\d{2}\s+)?(?:\[P\d\]\s*)?owner (?:rule|decision)\s*:\s*(.+)$", re.IGNORECASE)
+
 
 def lines(path):
-    text = Path(path).read_text(encoding="utf-8")
-    if text.startswith("---\n"):
-        text = text.split("\n---\n", 1)[1]
-    for line in text.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            yield {"key": f"{path}:{hashlib.sha256(line.encode()).hexdigest()[:12]}", "path": path, "text": scrub(line, 500)}
+    if Path(path).name != "MEMORY.md":
+        return
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        m = MARKER.match(line.strip())
+        if m:
+            yield {"key": f"memory:{hashlib.sha256(line.strip().encode()).hexdigest()[:12]}", "text": scrub(m.group(1), 500)}
 
 
 if __name__ == "__main__":

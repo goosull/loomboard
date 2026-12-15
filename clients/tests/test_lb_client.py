@@ -32,12 +32,13 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(calls, [{"name": "decisions_for_scope", "arguments": {"scope": "bot-a"}}])
 
 
-    def assert_fails_open(self, mode):
+    def assert_fails_open(self, mode, *words):
         start = time.monotonic()
-        out, calls = self.run_client("preflight", "release", FAKE_BRIDGE_MODE=mode, LOOMBOARD_TIMEOUT="1")
+        out, calls = self.run_client("preflight", "release", *words, FAKE_BRIDGE_MODE=mode, LOOMBOARD_TIMEOUT="1")
         self.assertLess(time.monotonic() - start, 10)
-        self.assertEqual((out.returncode, out.stdout, calls), (0, "", []))
-        self.assertIn("ledger unavailable", out.stderr)
+        self.assertEqual((out.returncode, out.stdout), (0, ""))
+        self.assertEqual(out.stderr, "lb-client: ledger unavailable, no decisions shown\n")
+        return calls
 
     def test_exited_bridge_fails_open(self):
         self.assert_fails_open("exit")
@@ -45,6 +46,14 @@ class ClientTest(unittest.TestCase):
     def test_silent_bridge_fails_open(self):
         self.assert_fails_open("silent")
 
+    def test_bridge_that_stops_reading_fails_open(self):
+        self.assert_fails_open("deaf", "x" * 300000)
+
+    def test_null_result_fails_open(self):
+        self.assertEqual(len(self.assert_fails_open("null")), 1)
+
+    def test_invalid_row_prints_nothing(self):
+        self.assertEqual(len(self.assert_fails_open("badrow")), 1)
 
 if __name__ == "__main__":
     unittest.main()

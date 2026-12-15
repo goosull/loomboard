@@ -33,17 +33,17 @@ def owner_events(item, events, since):
     by_id = {e["id"]: e for e in events}
     found = []
     for e in events:
-        text = e["data"].get("text")
-        if e["actor"]["kind"] != "owner" or not text or e["at"] < since:
+        data = e["data"]
+        ask = by_id.get(data.get("answers"), {}).get("data", {}).get("ask")
+        if e["actor"]["kind"] != "owner" or not ask or data.get("skipped") or not data.get("text") or e["at"] < since:
             continue
-        asked = by_id.get(e["data"].get("answers"), {}).get("data", {})
+        labels = [o.get("label") or "" for q in ask.get("questions", []) for o in q.get("options", [])]
         found.append({
             "event": e["id"],
             "at": e["at"],
             "link": f"item:{item['number']}#{e['id']}",
-            "title": scrub(item["title"], 120),
-            "question": scrub(asked.get("question") or asked.get("text"), 500),
-            "text": scrub(text, 1000),
+            "picked": [scrub(label, 120) for label in labels if label and label in data["text"]],
+            "text": scrub(data["text"], 1000),
         })
     return found
 

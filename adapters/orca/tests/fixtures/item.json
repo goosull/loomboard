@@ -1,11 +1,13 @@
 {
- "item": {"uid": "u-1", "number": 7, "title": "Pick a release day", "lastActivityAt": 3000},
+ "item": {"uid": "u-1", "number": 7, "title": "Pick a release day", "lastActivityAt": 4000},
  "events": [
   {"id": "e1", "kind": "made", "actor": {"kind": "bot", "botId": "b-1"}, "data": {"title": "Pick a release day"}, "at": 1000},
-  {"id": "e2", "kind": "commented", "actor": {"kind": "bot", "botId": "b-1"}, "data": {"text": "Ship on Monday or Friday?"}, "at": 1500},
-  {"id": "e3", "kind": "commented", "actor": {"kind": "owner"}, "data": {"text": "Monday, always.", "answers": "e2"}, "at": 2000},
+  {"id": "e2", "kind": "commented", "actor": {"kind": "bot", "botId": "b-1"}, "data": {"text": "Release day?", "ask": {"questions": [{"prompt": "Ship on Monday or Friday?", "options": [{"label": "Monday"}, {"label": "Friday"}]}]}}, "at": 1500},
+  {"id": "e3", "kind": "commented", "actor": {"kind": "owner"}, "data": {"text": "Monday, always.", "answers": "e2", "requestId": "r1"}, "at": 2000},
   {"id": "e4", "kind": "status", "actor": {"kind": "owner"}, "data": {"from": "needs_you", "to": "in_progress"}, "at": 2000},
-  {"id": "e5", "kind": "commented", "actor": {"kind": "owner"}, "data": {"text": "Never ship at night."}, "at": 3000},
-  {"id": "e6", "kind": "commented", "actor": {"kind": "owner"}, "data": {"text": "Use token: s3cretVALUE123 and mail ops@example.com"}, "at": 3500}
+  {"id": "e5", "kind": "commented", "actor": {"kind": "owner"}, "data": {"text": "Support note: member Jane Roe sent \"open sesame purple monkey\" as her password."}, "at": 3000},
+  {"id": "e6", "kind": "commented", "actor": {"kind": "owner"}, "data": {"text": "Friday. Use token: s3cretVALUE123 and mail ops@example.com", "answers": "e2", "requestId": "r2"}, "at": 3500},
+  {"id": "e7", "kind": "commented", "actor": {"kind": "owner"}, "data": {"text": "skip", "answers": "e2", "requestId": "r3", "skipped": true}, "at": 3600},
+  {"id": "e8", "kind": "commented", "actor": {"kind": "bot", "botId": "b-1"}, "data": {"text": "Support note: member Jane Roe sent \"open sesame purple monkey\"."}, "at": 4000}
  ]
 }
