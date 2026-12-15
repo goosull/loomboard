@@ -10,7 +10,14 @@ use rmcp::{
     },
     ErrorData, ServerHandler, ServiceExt,
 };
-use std::{env, io::Read, net::IpAddr, path::Path, sync::Arc};
+use std::{
+    env,
+    ffi::OsString,
+    io::Read,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 fn token_from_file(path: &Path) -> Result<String, &'static str> {
     let mut file = std::fs::File::open(path).map_err(|_| "cannot read token file")?;
@@ -55,6 +62,40 @@ fn board_url(value: &str) -> Result<reqwest::Url, &'static str> {
         return Err("board URL must use HTTPS or loopback HTTP");
     }
     Ok(url)
+}
+
+fn resolve_config(
+    bot: Option<&str>,
+    url: Option<OsString>,
+    token_file: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<(String, PathBuf), &'static str> {
+    let url = url
+        .map(|url| url.into_string().map_err(|_| "invalid board URL"))
+        .transpose()?;
+    let Some(bot) = bot else {
+        return Ok((
+            url.ok_or("missing board URL")?,
+            token_file.ok_or("missing token file")?.into(),
+        ));
+    };
+    if bot.is_empty()
+        || !bot
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    {
+        return Err("invalid bot id");
+    }
+    let token_file = match token_file {
+        Some(path) => path.into(),
+        None => Path::new(&home.ok_or("missing HOME")?)
+            .join(".local/share/loomboard")
+            .join(format!("{bot}.token")),
+    };
+    Ok((
+        url.unwrap_or_else(|| "http://127.0.0.1:8788/mcp".into()),
+        token_file,
+    ))
 }
 
 fn upstream_error(error: ServiceError, write: bool) -> ErrorData {
@@ -122,9 +163,19 @@ impl ServerHandler for Bridge {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let url = board_url(&env::var("LOOMBOARD_MCP_URL").map_err(|_| "missing board URL")?)?;
-    let token_path = env::var("LOOMBOARD_TOKEN_FILE").map_err(|_| "missing token file")?;
-    let token = token_from_file(Path::new(&token_path))?;
+    let mut args = env::args().skip(1);
+    let bot = match args.next().as_deref() {
+        Some("--bot") => Some(args.next().ok_or("missing bot id")?),
+        _ => None,
+    };
+    let (url, token_path) = resolve_config(
+        bot.as_deref(),
+        env::var_os("LOOMBOARD_MCP_URL"),
+        env::var_os("LOOMBOARD_TOKEN_FILE"),
+        env::var_os("HOME"),
+    )?;
+    let url = board_url(&url)?;
+    let token = token_from_file(&token_path)?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -196,6 +247,46 @@ mod tests {
             upstream_error(ServiceError::UnexpectedResponse, true).message,
             "board request failed"
         );
+    }
+
+    #[test]
+    fn bot_flag_defaults_only_unset_settings() {
+        let home = Some("/home/u".into());
+        assert_eq!(
+            resolve_config(Some("codex-1"), None, None, home.clone()).unwrap(),
+            (
+                "http://127.0.0.1:8788/mcp".to_string(),
+                PathBuf::from("/home/u/.local/share/loomboard/codex-1.token")
+            )
+        );
+        assert_eq!(
+            resolve_config(
+                Some("codex-1"),
+                Some("https://board.example/mcp".into()),
+                Some("/t".into()),
+                home.clone()
+            )
+            .unwrap(),
+            ("https://board.example/mcp".to_string(), PathBuf::from("/t"))
+        );
+        assert!(resolve_config(Some("../x"), None, None, home.clone()).is_err());
+        assert!(resolve_config(Some(""), None, None, home.clone()).is_err());
+        assert!(resolve_config(None, None, None, home.clone()).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![0xff]);
+            assert_eq!(
+                resolve_config(Some("codex-1"), Some(bad.clone()), None, home.clone()),
+                Err("invalid board URL")
+            );
+            assert_eq!(
+                resolve_config(Some("codex-1"), None, Some(bad.clone()), home)
+                    .unwrap()
+                    .1,
+                PathBuf::from(bad)
+            );
+        }
     }
 
     #[cfg(unix)]
