@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod capture;
+mod coverage;
 mod drift;
 mod view;
 
@@ -1142,8 +1145,18 @@ async fn proxy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        #[cfg(unix)]
+        Some("capture") => capture::run(args.get(2)),
+        Some("coverage") => std::process::exit(coverage::run(&args[2..])),
+        _ => serve(),
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.get(1).is_some_and(|command| command == "proxy") {
         return proxy(&args[2..]).await;
