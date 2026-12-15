@@ -12,6 +12,12 @@ RULES = [
     (re.compile(r"(?<![\w-])\+?\d(?:[ -]?\d){8,}(?![\w-])"), "[number]"),
 ]
 
+PROSE = [
+    (re.compile(r'"[^"]*"|“[^”]*”|‘[^’]*’|`[^`]*`'), "[quote]"),
+    (re.compile(r"\b((?i:members?|customers?|users?|clients?))\s+[A-Z][\w'-]*(?:\s+[A-Z][\w'-]*)*"), r"\1 [name]"),
+    (re.compile(r"\b[A-Z][a-z'-]+(?:\s+[A-Z][a-z'-]+)+"), "[name]"),
+]
+
 
 def scrub(text, limit):
     if not text:
@@ -19,3 +25,9 @@ def scrub(text, limit):
     for pattern, repl in RULES:
         text = pattern.sub(repl, text)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def scrub_prose(text, limit):
+    for pattern, repl in PROSE:
+        text = pattern.sub(repl, text or "")
+    return scrub(text, limit)

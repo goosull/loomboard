@@ -1,13 +1,13 @@
 # Record owner decisions on Loomboard
 
-Run `python3 <adapter folder>/collect.py`. It prints a JSON list of new owner answers to Needs-you asks: `event`, `link`, `picked` (the option labels the answer names, if any) and `text` (the owner's answer). Emails, secret-looking strings, URL query strings, ids and long numbers are already masked and each field is capped. If it prints nothing, stop.
+Run `python3 <adapter folder>/collect.py`. It prints a JSON list of new owner picks on Needs-you asks: `event`, `link` and `picks`, a list of `question` (the bot's ask question) and `picked` (the option label the owner chose). Quotes, names, emails, secret-looking strings, URL query strings, ids and long numbers are already masked and each field is capped. Free-text answers are never in this list. If it prints nothing, stop.
 
 For each event, write zero or one decision record:
 
-- Skip chit-chat, thanks, plain acknowledgements, questions the owner asks, image-only comments and replies that only make sense as a one-off nudge.
-- Keep decisions (a pick, an approval, a rejection), waits (the owner says to hold until someone or something) and instructions (a rule or direction for bots, projects or automations).
-- `text`: one short sentence (at most 500 characters) that summarizes the decision in the owner's own language and terms, from `picked` and `text` only. Never store the owner's raw text, quotes longer than a few words, masked values, secrets or personal data.
-- `tags`: two to five topic words (each at most 64 characters) from `picked` and `text`, plus the kind: `decision`, `wait` or `instruction`. Never use a masked value, name or number as a tag.
+- Skip an event when its subject or scope cannot be determined from `question` and `picked`, for example a bare `Yes` or `Approve` whose question does not name what is approved, and picks that only make sense as a one-off nudge.
+- Keep decisions (a pick, an approval, a rejection), waits (a pick to hold until someone or something) and instructions (a pick that sets a rule or direction for bots, projects or automations).
+- `text`: one short sentence (at most 500 characters) that summarizes the decision in the owner's own language and terms, from `question` and `picked` only. Never copy the question verbatim, and never store masked values, secrets or personal data.
+- `tags`: two to five topic words (each at most 64 characters) from `question` and `picked`, plus the kind: `decision`, `wait` or `instruction`. Never use a masked value, name or number as a tag.
 - `scope`: the bot or project names the decision applies to; an empty list when it applies everywhere.
 - `status`: `active`, or `waiting-on:<who>` for a wait.
 - Never write `expected_state`. It will be added only after the core apply gate ships.

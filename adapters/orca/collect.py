@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 
-from scrub import scrub
+from scrub import scrub, scrub_prose
 
 STATE = Path.home() / ".local/state/loomboard-orca-adapter/state.json"
 
@@ -29,6 +29,19 @@ def active_items(bot, since):
         cursor = ["--cursor", page["nextCursor"]]
 
 
+def picks(ask, text):
+    questions = ask.get("questions", [])
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if not questions or len(lines) != len(questions):
+        return None
+    found = []
+    for q, line in zip(questions, lines, strict=True):
+        if line not in [(o.get("label") or "").strip() for o in q.get("options", [])]:
+            return None
+        found.append({"question": scrub_prose(q.get("prompt"), 300), "picked": scrub(line, 120)})
+    return found
+
+
 def owner_events(item, events, since):
     by_id = {e["id"]: e for e in events}
     found = []
@@ -37,14 +50,9 @@ def owner_events(item, events, since):
         ask = by_id.get(data.get("answers"), {}).get("data", {}).get("ask")
         if e["actor"]["kind"] != "owner" or not ask or data.get("skipped") or not data.get("text") or e["at"] < since:
             continue
-        labels = [o.get("label") or "" for q in ask.get("questions", []) for o in q.get("options", [])]
-        found.append({
-            "event": e["id"],
-            "at": e["at"],
-            "link": f"item:{item['number']}#{e['id']}",
-            "picked": [scrub(label, 120) for label in labels if label and label in data["text"]],
-            "text": scrub(data["text"], 1000),
-        })
+        chosen = picks(ask, data["text"])
+        if chosen:
+            found.append({"event": e["id"], "at": e["at"], "link": f"item:{item['number']}#{e['id']}", "picks": chosen})
     return found
 
 

@@ -16,7 +16,7 @@ class ClientTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "calls"
             env = {**os.environ, "LOOMBOARD_BRIDGE": str(HERE / "fake_bridge.py"), "FAKE_BRIDGE_LOG": str(log), **extra}
-            out = subprocess.run([sys.executable, str(CLIENT), *args], env=env, capture_output=True, text=True, check=False)
+            out = subprocess.run([sys.executable, str(CLIENT), *args], env=env, capture_output=True, text=True, check=False, timeout=60)
             calls = log.read_text().splitlines() if log.exists() else []
             return out, [json.loads(line) for line in calls]
 
@@ -47,7 +47,7 @@ class ClientTest(unittest.TestCase):
         self.assert_fails_open("silent")
 
     def test_bridge_that_stops_reading_fails_open(self):
-        self.assert_fails_open("deaf", "x" * 300000)
+        self.assert_fails_open("deaf", *["x" * 1000] * 300)
 
     def test_null_result_fails_open(self):
         self.assertEqual(len(self.assert_fails_open("null")), 1)
