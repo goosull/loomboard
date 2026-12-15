@@ -11,10 +11,6 @@ struct Drift {
     expected: Value,
     actual: String,
     machine: String,
-    #[serde(skip)]
-    auto: Option<Value>,
-    #[serde(skip)]
-    fix: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -152,33 +148,28 @@ fn compare(decision: &Value, machines: &Machines) -> Vec<Drift> {
     );
     let found = targets(name, machines);
     let mut drift = Vec::new();
-    let mut add =
-        |machine: &str, actual: String, auto: Option<&Value>, fix: Option<&'static str>| {
-            drift.push(Drift {
-                decision_id: decision["id"].clone(),
-                automation: name.into(),
-                expected: exp.clone(),
-                actual,
-                machine: machine.into(),
-                auto: auto.cloned(),
-                fix: fix.filter(|_| found.len() <= 1),
-            })
-        };
+    let mut add = |machine: &str, actual: String| {
+        drift.push(Drift {
+            decision_id: decision["id"].clone(),
+            automation: name.into(),
+            expected: exp.clone(),
+            actual,
+            machine: machine.into(),
+        });
+    };
     match state {
-        Some("removed") => found
-            .iter()
-            .for_each(|(m, a)| add(m, "present".into(), Some(a), Some("remove"))),
+        Some("removed") => found.iter().for_each(|(m, _)| add(m, "present".into())),
         Some("disabled") => {
-            for (m, a) in found.iter().filter(|(_, a)| truthy(&a["enabled"])) {
-                add(m, "enabled".into(), Some(a), Some("disable"));
+            for (m, _) in found.iter().filter(|(_, a)| truthy(&a["enabled"])) {
+                add(m, "enabled".into());
             }
         }
         Some("enabled") => {
             if found.is_empty() {
-                add("all", "absent".into(), None, None);
+                add("all", "absent".into());
             }
-            for (m, a) in found.iter().filter(|(_, a)| !truthy(&a["enabled"])) {
-                add(m, "disabled".into(), Some(a), None);
+            for (m, _) in found.iter().filter(|(_, a)| !truthy(&a["enabled"])) {
+                add(m, "disabled".into());
             }
         }
         _ => {}
@@ -192,19 +183,19 @@ fn compare(decision: &Value, machines: &Machines) -> Vec<Drift> {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                add(
-                    m,
-                    format!("cadence {shown}"),
-                    Some(a),
-                    state.map(|_| "cadence"),
-                );
+                add(m, format!("cadence {shown}"));
             }
         }
     }
     drift
 }
 
-fn report(decisions: &[Value], machines: &Machines, page_error: Option<&str>) -> Report {
+fn report(
+    decisions: &[Value],
+    machines: &Machines,
+    page_error: Option<&str>,
+    apply: bool,
+) -> Report {
     let (mut drift, mut bad, mut invalid, mut valid) = (Vec::new(), 0, Vec::new(), Vec::new());
     for d in decisions {
         if let Some(why) = invalid_reason(&d["expected_state"]) {
@@ -256,83 +247,38 @@ fn report(decisions: &[Value], machines: &Machines, page_error: Option<&str>) ->
             });
         }
     }
-    for e in &mut drift {
-        let id = e.auto.as_ref().map_or(&Value::Null, |a| &a["id"]);
-        if conflicts
-            .iter()
-            .any(|c| &c.automation == id && c.machine == e.machine)
-        {
-            e.fix = None;
-        }
-    }
+    let report_only = page_error
+        .map(|e| {
+            format!("could not confirm a complete, consistent read ({e}); --apply is disabled")
+        })
+        .or_else(|| {
+            apply.then(|| {
+                "--apply is disabled because no trusted owner authorization source is available"
+                    .into()
+            })
+        });
     Report {
         checked: valid.len(),
         ok: valid.len() - bad,
         drift,
         invalid,
         conflicts,
-        report_only: page_error.map(|e| {
-            format!("could not confirm a complete, consistent read ({e}); --apply is disabled")
-        }),
+        report_only,
         repeat_corrections_14d: Value::Null,
-        applied: None,
+        applied: apply.then(Vec::new),
     }
 }
 
-fn orca(args: Vec<String>, env: &str) -> Vec<String> {
-    let mut cmd: Vec<String> = vec!["orca".into(), "automations".into()];
-    cmd.extend(args);
-    cmd.extend(["--environment".into(), env.into()]);
-    cmd
-}
-
 fn list_automations(env: &str) -> Result<Vec<Value>, Error> {
-    let cmd = orca(vec!["list".into(), "--json".into()], env);
-    let out = Command::new(&cmd[0]).args(&cmd[1..]).output()?;
+    let args = ["automations", "list", "--json", "--environment", env];
+    let out = Command::new("orca").args(args).output()?;
     if !out.status.success() {
-        return Err(format!("{} failed: {}", cmd.join(" "), out.status).into());
+        return Err(format!("orca {} failed: {}", args.join(" "), out.status).into());
     }
     let parsed: Value = serde_json::from_slice(&out.stdout)?;
     Ok(serde_json::from_value(
         parsed["result"]["automations"].clone(),
     )?)
-}
-
-fn apply_fixes(
-    rep: &Report,
-    status_of: impl Fn(&Value) -> Option<String>,
-    mut run: impl FnMut(&[String]) -> Result<(), Error>,
-) -> Result<Vec<Vec<String>>, Error> {
-    let mut applied = Vec::new();
-    if rep.report_only.is_some() {
-        return Ok(applied);
-    }
-    for e in &rep.drift {
-        if status_of(&e.decision_id).as_deref() != Some("active") {
-            continue;
-        }
-        let (Some(fix), Some(auto)) = (e.fix, &e.auto) else {
-            continue;
-        };
-        let id = auto["id"]
-            .as_str()
-            .map_or_else(|| auto["id"].to_string(), str::to_string);
-        let args = match fix {
-            "remove" => vec!["remove".into(), id],
-            "disable" => vec!["edit".into(), id, "--disabled".into()],
-            _ => vec![
-                "edit".into(),
-                id,
-                "--trigger".into(),
-                e.expected["cadence"].as_str().unwrap_or_default().into(),
-            ],
-        };
-        let cmd = orca(args, &e.machine);
-        eprintln!("+ {}", cmd.join(" "));
-        run(&cmd)?;
-        applied.push(cmd);
-    }
-    Ok(applied)
 }
 
 fn scan(
@@ -369,7 +315,7 @@ pub async fn run(args: &[String]) -> Result<(), Error> {
         .build()?;
     let (decisions, page_error) = fetch_decisions(&client, &board).await;
     let machines = scan(envs, list_automations)?;
-    let mut rep = report(&decisions, &machines, page_error.as_deref());
+    let mut rep = report(&decisions, &machines, page_error.as_deref(), apply);
     let url = format!(
         "{}/decisions/corrections?days=14",
         board.trim_end_matches('/')
@@ -378,23 +324,6 @@ pub async fn run(args: &[String]) -> Result<(), Error> {
         Ok(Value::Object(o)) => o.get("count").cloned().unwrap_or(Value::Null),
         _ => Value::Null,
     };
-    if apply {
-        let status_of = |id: &Value| {
-            decisions
-                .iter()
-                .rev()
-                .find(|d| &d["id"] == id)
-                .and_then(|d| d["status"].as_str().map(str::to_string))
-        };
-        rep.applied = Some(apply_fixes(&rep, status_of, |cmd| {
-            let status = Command::new(&cmd[0]).args(&cmd[1..]).status()?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("{} failed: {status}", cmd.join(" ")).into())
-            }
-        })?);
-    }
     println!("{}", serde_json::to_string_pretty(&rep)?);
     Ok(())
 }
@@ -404,7 +333,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn report_and_apply() {
+    fn name_matches_still_report_drift_when_apply_is_requested() {
         let decisions: Vec<Value> = serde_json::from_value(json!([
             {"id": 1, "status": "active", "expected_state": {"automation": "nightly", "state": "removed"}},
             {"id": 2, "status": "active", "expected_state": {"automation": "sync", "state": "enabled", "cadence": "FREQ=DAILY"}},
@@ -427,7 +356,7 @@ mod tests {
                 vec![json!({"id": "b3", "name": "old", "enabled": true, "rrule": null})],
             ),
         ];
-        let rep = report(&decisions, &machines, None);
+        let rep = report(&decisions, &machines, None, false);
         assert_eq!((rep.checked, rep.ok), (4, 1));
         let got: Vec<_> = rep
             .drift
@@ -442,46 +371,60 @@ mod tests {
                 (json!(3), "enabled", "box")
             ]
         );
-        let status_of = |id: &Value| {
-            decisions
-                .iter()
-                .find(|d| &d["id"] == id)
-                .map(|d| d["status"].as_str().unwrap().to_string())
-        };
-        let mut ran = Vec::new();
-        let applied = apply_fixes(&rep, status_of, |c| {
-            ran.push(c.to_vec());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(ran, applied);
-        assert_eq!(
-            ran,
-            [
-                vec![
-                    "orca",
-                    "automations",
-                    "remove",
-                    "a1",
-                    "--environment",
-                    "local"
-                ],
-                vec![
-                    "orca",
-                    "automations",
-                    "edit",
-                    "a2",
-                    "--trigger",
-                    "FREQ=DAILY",
-                    "--environment",
-                    "local"
-                ]
-            ]
-        );
         let out = serde_json::to_value(&rep).unwrap();
         assert_eq!(
             out["drift"][0],
             json!({"decision_id": 1, "automation": "nightly", "expected": {"automation": "nightly", "state": "removed"}, "actual": "present", "machine": "local"})
+        );
+        assert!(out.get("applied").is_none());
+        assert!(out.get("report_only").is_none());
+
+        let applied = serde_json::to_value(report(&decisions, &machines, None, true)).unwrap();
+        assert_eq!(applied["drift"], out["drift"]);
+        assert_eq!(applied["applied"], json!([]));
+        assert!(applied["report_only"].is_string());
+    }
+
+    #[test]
+    fn exact_target_and_requested_action_do_not_authorize_apply() {
+        let machines = vec![(
+            "box".into(),
+            vec![json!({"id": "a1", "name": "nightly", "enabled": true, "rrule": "FREQ=WEEKLY"})],
+        )];
+        for status in ["active", "waiting-on:owner", "superseded", "inactive"] {
+            for (state, cadence, actual) in [
+                ("removed", None, "present"),
+                ("disabled", None, "enabled"),
+                ("enabled", Some("FREQ=DAILY"), "cadence FREQ=WEEKLY"),
+            ] {
+                let mut expected =
+                    json!({"automation": "a1", "state": state, "environment": "box"});
+                if let Some(cadence) = cadence {
+                    expected["cadence"] = json!(cadence);
+                }
+                let decision = json!({
+                    "id": 1, "actor": "owner", "status": status,
+                    "text": "I approve this automation change", "expected_state": expected,
+                });
+                let out = serde_json::to_value(report(&[decision], &machines, None, true)).unwrap();
+                assert_eq!(out["drift"].as_array().unwrap().len(), 1);
+                assert_eq!(out["drift"][0]["automation"], "a1");
+                assert_eq!(out["drift"][0]["machine"], "box");
+                assert_eq!(out["drift"][0]["actual"], actual);
+                assert_eq!(out["applied"], json!([]));
+                assert_eq!(out["report_only"], "--apply is disabled because no trusted owner authorization source is available");
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_read_keeps_its_diagnostic() {
+        let out =
+            serde_json::to_value(report(&[], &vec![], Some("incomplete page"), true)).unwrap();
+        assert_eq!(out["applied"], json!([]));
+        assert_eq!(
+            out["report_only"],
+            "could not confirm a complete, consistent read (incomplete page); --apply is disabled"
         );
     }
 
@@ -497,20 +440,8 @@ mod tests {
         .unwrap();
         assert_eq!(calls, ["local", "box"]);
         let decision = json!({"id": 1, "status": "active", "expected_state": {"automation": "nightly", "state": "removed"}});
-        let rep = report(&[decision], &machines, None);
+        let rep = report(&[decision], &machines, None, false);
         assert_eq!(rep.drift.len(), 1);
-        assert_eq!(rep.drift[0].fix, Some("remove"));
-        let applied = apply_fixes(&rep, |_| Some("active".into()), |_| Ok(())).unwrap();
-        assert_eq!(
-            applied,
-            [vec![
-                "orca",
-                "automations",
-                "remove",
-                "a1",
-                "--environment",
-                "local"
-            ]]
-        );
+        assert_eq!(rep.drift[0].machine, "local");
     }
 }

@@ -4,22 +4,24 @@ Optional helpers for running Loomboard next to Orca. Nothing here is part of the
 
 ## Drift checker
 
-`loomboard drift-check` compares active decisions that carry `expected_state` with the automations Orca really has. It uses the `orca` CLI.
+`loomboard drift-check` compares decisions that carry `expected_state` with the automations Orca really has. It uses the `orca` CLI.
 
 ```sh
 loomboard drift-check [--board http://127.0.0.1:PORT] [--environment <name>]... [--apply]
 ```
 
 - It reads `GET <board>/decisions` (`--board`, or `LOOMBOARD_URL` when omitted) (no filters, paged) and keeps rows whose `expected_state` is not null. The shape is `{"automation": "<name or id>", "state": "removed"|"disabled"|"enabled", "cadence": "<rrule or cron, optional>"}`.
-- It runs `orca automations list --json --environment local` for this machine (so an inherited `ORCA_ENVIRONMENT` or `ORCA_PAIRING_CODE` cannot redirect it), plus the same command with `--environment <name>` for each other machine you name, once per name. Every `--apply` command carries the same `--environment`.
+- It runs `orca automations list --json --environment local` for this machine (so an inherited `ORCA_ENVIRONMENT` or `ORCA_PAIRING_CODE` cannot redirect it), plus the same command with `--environment <name>` for each other machine you name, once per name.
 - `removed` means no automation has that name or id. `disabled` means absent or `enabled=false`. `enabled` means present and enabled. `cadence` must equal the automation's `rrule`, compared case-insensitively. Automations are matched by name or id.
-- A malformed `expected_state` (not an object, no automation, unknown state, wrong types, or neither state nor cadence) is listed under `invalid` and skipped. A cadence without a state is report-only: cadence-only edits are not supported. A target matching more than one automation (two machines or two on one machine) and two active decisions that want different states for one automation (`conflicts`, grouped by the matched automation id and machine, even when a decision already matches reality) are reported but never applied.
-- stdout is a JSON report: `{checked, ok, drift: [{decision_id, automation, expected, actual, machine}]}`. By default it only reports.
-- `--apply` fixes drift only for decisions whose status is exactly `active` (never `waiting-on:*`), and only for the automation the decision names: `orca automations remove <id>`, `orca automations edit <id> --disabled`, or `orca automations edit <id> --trigger <cadence>`. Drift of an `enabled` decision is reported but never fixed. It never creates automations. Each command is printed to stderr as it runs and listed under `applied` in the report.
+- A malformed `expected_state` (not an object, no automation, unknown state, wrong types, or neither state nor cadence) is listed under `invalid` and skipped. Two active decisions that disagree about the state or cadence of one automation are listed under `conflicts`, grouped by automation ID and environment, even when one decision already matches reality.
+- stdout is a JSON report with `checked`, `ok`, and `drift` entries containing `decision_id`, `automation`, `expected`, `actual`, and `machine`.
+- `--apply` is accepted for compatibility and produces a report with `applied: []` and a `report_only` reason. The decisions API authenticates board writers. Applying drift requires a trusted owner authorization source that can verify a fresh, explicit, active approval for the exact automation ID, action (including the proposed cadence for cadence changes), and environment. The checker has no such source.
 
 The report also carries `repeat_corrections_14d`, the `count` from `GET /decisions/corrections?days=14`, or null if that read fails.
 
-It reads every page (`limit=200`, `offset=0,200,...` until a page is shorter than 200) twice. `--apply` is disabled (report only, with `report_only` in the report) unless a `limit=1` probe returns at most one row (the server pages), both reads succeed, and both return the same decision ids and statuses.
+It uses a `limit=1` probe to check pagination and reads pages of 200 with offsets `0,200,...` until a page is shorter than 200. It compares decision IDs and statuses across two reads when the probe confirms paging. Pagination or read inconsistencies are shown in `report_only`.
+
+If you still run the legacy Python checker, omit `--apply` until you replace it with this version.
 
 Test: `cargo test --bin loomboard drift` (no network).
 
