@@ -1,3 +1,4 @@
+mod drift;
 mod view;
 
 use axum::{
@@ -1146,6 +1147,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.get(1).is_some_and(|command| command == "proxy") {
         return proxy(&args[2..]).await;
+    }
+    if args.get(1).is_some_and(|command| command == "drift-check") {
+        return drift::run(&args[2..]).await;
     }
     let contents = std::fs::read_to_string(env::var("BOARD_IDENTITIES_FILE")?)?;
     let identities: HashMap<String, String> = serde_json::from_str(&contents).map_err(|error| {
