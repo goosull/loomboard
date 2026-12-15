@@ -447,6 +447,27 @@ fn find_decisions(
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?))
 }
 
+#[derive(Deserialize)]
+struct CorrectionQuery {
+    days: Option<i64>,
+}
+
+fn repeat_corrections(db: &Connection, days: i64) -> rusqlite::Result<i64> {
+    db.query_row("SELECT COUNT(*) FROM decisions n JOIN decisions o ON o.id=n.supersedes_id WHERE n.created_at - o.created_at <= ?1 * 86400 AND NOT EXISTS (SELECT value FROM json_each(COALESCE(n.scope,'[]')) EXCEPT SELECT value FROM json_each(COALESCE(o.scope,'[]'))) AND NOT EXISTS (SELECT value FROM json_each(COALESCE(o.scope,'[]')) EXCEPT SELECT value FROM json_each(COALESCE(n.scope,'[]')))", [days], |r| r.get(0))
+}
+
+async fn corrections(
+    State(db): State<Db>,
+    Query(q): Query<CorrectionQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let days = q.days.unwrap_or(14).clamp(1, 365);
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let count = repeat_corrections(&db, days).map_err(db_err)?;
+    Ok(Json(serde_json::json!({"days": days, "count": count})))
+}
+
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 struct EntryFilter {
     actor: Option<String>,
@@ -1053,6 +1074,7 @@ fn app_with_context(
         .route("/entries", get(entries).post(add_entry))
         .route("/entries/{id}", get(get_entry))
         .route("/decisions", get(decisions).post(add_decision))
+        .route("/decisions/corrections", get(corrections))
         .route("/decisions/{id}/supersede", post(supersede))
         .route("/preflight", get(preflight))
         .route("/handoffs", post(handoff))
@@ -2180,5 +2202,15 @@ mod tests {
             created
         );
         assert_eq!(get("/decisions?q=Second").await, Vec::<i64>::new());
+    }
+
+    #[test]
+    fn repeat_corrections_count_same_scope_replacements_within_days() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(DECISIONS_SCHEMA).unwrap();
+        db.execute_batch("INSERT INTO decisions(id,text,scope,created_at) VALUES (1,'a','[\"bot-a\",\"bot-b\"]',0),(4,'d','[\"bot-a\"]',0),(6,'f','[]',0); INSERT INTO decisions(id,text,scope,supersedes_id,created_at) VALUES (2,'b','[\"bot-b\",\"bot-a\"]',1,86400),(3,'c','[\"bot-a\",\"bot-b\"]',2,86400*16),(5,'e','[\"bot-c\"]',4,86400),(7,'g','[]',6,86400*14)").unwrap();
+        assert_eq!(repeat_corrections(&db, 14).unwrap(), 2);
+        assert_eq!(repeat_corrections(&db, 15).unwrap(), 3);
+        assert_eq!(repeat_corrections(&db, 1).unwrap(), 1);
     }
 }

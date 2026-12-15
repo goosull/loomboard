@@ -85,6 +85,7 @@ A small durable table for decisions and waits, separate from context entries: **
 - `decisions_for_scope` (`GET /decisions?scope=name`) returns decisions whose scope contains the name or is empty, newest first, at most 100. `include_superseded=true` also returns retired rows.
 - `GET /decisions` (and `search_decisions`) also take `limit` (1 to 200, clamped) and `offset` (default 0) to page through every row, newest first by `id`; the response stays a plain JSON list and a short page is the last one.
 - `preflight` (`GET /preflight?q=words&scope=name`) returns decisions matching the words plus those for the scope in one call, at most 50. Read it before starting work.
+- `GET /decisions/corrections?days=14` returns `{days, count}`: the number of repeat corrections, decisions that supersede (via `supersedes_id`) a decision with the same scope set recorded at most `days` (1 to 365, default 14) earlier.
 
 Reads are anonymous like the rest of the board; only writes need a token.
 

@@ -173,6 +173,10 @@ def main():
     for env in a.environment:
         machines[env] = list_automations(env)
     rep = report(decisions, machines, page_error)
+    try:
+        rep["repeat_corrections_14d"] = get_json(os.environ["LOOMBOARD_URL"].rstrip("/") + "/decisions/corrections?days=14")["count"]
+    except (OSError, ValueError, KeyError):
+        rep["repeat_corrections_14d"] = None
     applied = apply_fixes(rep, {d["id"]: d.get("status") for d in decisions}) if a.apply else []
     for e in rep["drift"]:
         e.pop("_auto"), e.pop("_fix")

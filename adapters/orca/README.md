@@ -17,6 +17,8 @@ LOOMBOARD_URL=http://127.0.0.1:PORT python3 adapters/orca/drift_check.py [--envi
 - stdout is a JSON report: `{checked, ok, drift: [{decision_id, automation, expected, actual, machine}]}`. By default it only reports.
 - `--apply` fixes drift only for decisions whose status is exactly `active` (never `waiting-on:*`), and only for the automation the decision names: `orca automations remove <id>`, `orca automations edit <id> --disabled`, or `orca automations edit <id> --trigger <cadence>`. Drift of an `enabled` decision is reported but never fixed. It never creates automations. Each command is printed to stderr as it runs and listed under `applied` in the report.
 
+The report also carries `repeat_corrections_14d`, the `count` from `GET /decisions/corrections?days=14`, or null if that read fails.
+
 It reads every page (`limit=200`, `offset=0,200,...` until a page is shorter than 200) twice. `--apply` is disabled (report only, with `report_only` in the report) unless a `limit=1` probe returns at most one row (the server pages), both reads succeed, and both return the same decision ids and statuses.
 
 Test: `python3 -m unittest adapters/orca/test_drift_check.py` (no network).
