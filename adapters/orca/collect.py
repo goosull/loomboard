@@ -4,6 +4,8 @@ import sys
 import time
 from pathlib import Path
 
+from scrub import scrub
+
 STATE = Path.home() / ".local/state/loomboard-orca-adapter/state.json"
 
 
@@ -36,13 +38,12 @@ def owner_events(item, events, since):
             continue
         asked = by_id.get(e["data"].get("answers"), {}).get("data", {})
         found.append({
-            "item": item["number"],
-            "title": item["title"],
             "event": e["id"],
             "at": e["at"],
             "link": f"item:{item['number']}#{e['id']}",
-            "question": asked.get("question") or asked.get("text"),
-            "text": text,
+            "title": scrub(item["title"], 120),
+            "question": scrub(asked.get("question") or asked.get("text"), 500),
+            "text": scrub(text, 1000),
         })
     return found
 

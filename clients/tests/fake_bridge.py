@@ -2,9 +2,14 @@
 import json
 import os
 import sys
+import time
 
 ROWS = {"preflight": [{"id": 2, "text": "Ship on Monday", "source_url": "item:7#e3", "created_at": 86400}],
         "decisions_for_scope": []}
+if os.environ.get("FAKE_BRIDGE_MODE") == "silent":
+    time.sleep(30)
+if os.environ.get("FAKE_BRIDGE_MODE") == "exit":
+    sys.exit(1)
 for line in sys.stdin:
     msg = json.loads(line)
     if "id" not in msg:

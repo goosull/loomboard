@@ -3,6 +3,8 @@ import json
 import sys
 from pathlib import Path
 
+from scrub import scrub
+
 
 def lines(path):
     text = Path(path).read_text(encoding="utf-8")
@@ -11,7 +13,7 @@ def lines(path):
     for line in text.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
-            yield {"key": f"{path}:{hashlib.sha256(line.encode()).hexdigest()[:12]}", "path": path, "text": line}
+            yield {"key": f"{path}:{hashlib.sha256(line.encode()).hexdigest()[:12]}", "path": path, "text": scrub(line, 500)}
 
 
 if __name__ == "__main__":

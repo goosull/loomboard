@@ -26,3 +26,5 @@ Test: `cargo test --bin loomboard drift` (no network).
 ## Decision capture
 
 This folder also captures owner decisions from Orca items into the decision ledger. `python3 adapters/orca/collect.py` prints new owner comments on the items of every local bot as JSON and exits 1 when there are none, so it can be an Orca automation `--precheck`; its state lives in `~/.local/state/loomboard-orca-adapter/`. The automation prompt in `adapters/orca/prompt.md` turns each event into at most one summarized record and acks it with `collect.py --ack <event>`. For a backfill, `collect.py --days 14` and `memory_lines.py <files>` print candidates without touching the state. Tests: `python3 -m unittest discover -s adapters/orca/tests`.
+
+Records written by this adapter must not be used with `loomboard drift-check --apply` until core apply verifies a current owner decision and the exact automation id; use them for the drift report only. Captured text, titles, questions and memory lines are masked (emails, secret-looking strings, URL query strings, ids, long numbers) and capped by `scrub.py` before they are printed.
