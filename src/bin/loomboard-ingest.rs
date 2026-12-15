@@ -8,13 +8,19 @@ use axum::{
 };
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{Implementation, ServerCapabilities, ServerConfig},
-    schemars, tool, tool_handler, tool_router,
+    model::{
+        Implementation, ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerConfig,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
     transport::{
         streamable_http_server::session::never::NeverSessionManager, StreamableHttpServerConfig,
         StreamableHttpService,
     },
-    ServerHandler,
+    RoleServer, ServerHandler,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +36,8 @@ use unicode_normalization::UnicodeNormalization;
 const BOARD_URL: &str = "http://localhost:8787/entries";
 const MAX_REQUEST: usize = 8192;
 const MAX_PER_MINUTE: u32 = 120;
+const STATUS_URI: &str = "loomboard://status";
+const STATUS_LINE: &str = "loomboard-ingest ok";
 
 fn token_file(path: &Path) -> Result<String, &'static str> {
     let mut file = std::fs::File::open(path).map_err(|_| "cannot open token file")?;
@@ -533,12 +541,40 @@ impl Ingest {
 #[tool_handler]
 impl ServerHandler for Ingest {
     fn get_info(&self) -> ServerConfig {
-        let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::from_build_env());
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let config =
+            ServerConfig::new(capabilities).with_server_info(Implementation::from_build_env());
         match &self.gateway.instructions {
             Some(text) => config.with_instructions(text.clone()),
             None => config,
         }
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, rmcp::ErrorData> {
+        let status = Resource::new(STATUS_URI, "status").with_mime_type("text/plain");
+        Ok(ListResourcesResult::with_all_items(vec![status]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
+        if request.uri != STATUS_URI {
+            return Err(rmcp::ErrorData::resource_not_found(
+                "Unknown resource",
+                None,
+            ));
+        }
+        let contents = ResourceContents::text(STATUS_LINE, STATUS_URI).with_mime_type("text/plain");
+        Ok(ReadResourceResult::new(vec![contents]).into())
     }
 }
 
@@ -841,6 +877,58 @@ mod tests {
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(json["result"]["instructions"].as_str(), configured);
         }
+    }
+
+    #[tokio::test]
+    async fn status_resource_is_listed_and_readable() {
+        let router = app(Gateway {
+            token: Arc::new("a".repeat(32)),
+            board_token: Arc::new("b".repeat(32)),
+            board_url: BOARD_URL.into(),
+            source_rules: Arc::new(test_rules()),
+            client: reqwest::Client::new(),
+            rate: Arc::new(Mutex::new((Instant::now(), 0))),
+            instructions: None,
+        });
+        let call = |body: &'static str| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/mcp")
+                            .header("host", "localhost")
+                            .header("authorization", format!("Bearer {}", "a".repeat(32)))
+                            .header("content-type", "application/json")
+                            .header("accept", "application/json, text/event-stream")
+                            .header("mcp-protocol-version", "2025-11-25")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 65536).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let listed =
+            call(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{}}"#).await;
+        let resources = listed["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], STATUS_URI);
+        assert_eq!(resources[0]["mimeType"], "text/plain");
+        let read = call(
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"loomboard://status"}}"#,
+        )
+        .await;
+        assert_eq!(read["result"]["contents"][0]["text"], STATUS_LINE);
+        let other = call(
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"loomboard://other"}}"#,
+        )
+        .await;
+        assert_eq!(other["error"]["code"], -32002);
     }
 
     #[tokio::test]
