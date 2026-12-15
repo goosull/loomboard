@@ -111,6 +111,19 @@ fn migrate_handoffs(db: &mut Connection) -> rusqlite::Result<()> {
     if !has_cancelled {
         tx.execute("ALTER TABLE handoffs ADD COLUMN cancelled_at INTEGER", [])?;
     }
+    let has_created: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('handoffs') WHERE name='created_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_created {
+        tx.execute("ALTER TABLE handoffs ADD COLUMN created_at INTEGER", [])?;
+    }
+    // A rolled-back writer can insert rows without a timestamp.
+    tx.execute(
+        "UPDATE handoffs SET created_at=unixepoch() WHERE created_at IS NULL",
+        [],
+    )?;
     tx.commit()
 }
 
@@ -719,7 +732,7 @@ async fn handoff(
         context_refs: h.context_refs,
     })
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "encoding error"))?;
-    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content, format) VALUES (?1, ?2, ?3, ?4, 'signal-v1') ON CONFLICT(id) DO NOTHING", params![h.id, actor, h.recipient, content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+    let changed = db.execute("INSERT INTO handoffs(id, sender, recipient, content, format, created_at) VALUES (?1, ?2, ?3, ?4, 'signal-v1', unixepoch()) ON CONFLICT(id) DO NOTHING", params![h.id, actor, h.recipient, content]).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
     if changed == 0 {
         return Err((StatusCode::CONFLICT, "handoff id already exists"));
     }
@@ -744,6 +757,37 @@ async fn pending(
     Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "database error")
     })?))
+}
+
+const DEFAULT_STALE_SECONDS: i64 = 3600;
+
+#[derive(Default, Deserialize, schemars::JsonSchema)]
+struct StaleQuery {
+    /// Minimum age in seconds (default 3600).
+    older_than: Option<i64>,
+    /// Page size, 1 to 200 (default 50).
+    limit: Option<i64>,
+    /// Rows to skip, oldest first (default 0).
+    offset: Option<i64>,
+}
+
+async fn stale(
+    State(db): State<Db>,
+    Query(q): Query<StaleQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let older_than = q.older_than.unwrap_or(DEFAULT_STALE_SECONDS).max(0);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let db = db
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
+    let mut stmt = db.prepare("SELECT 'handoff', id, recipient, unixepoch()-created_at AS age FROM handoffs WHERE acknowledged_at IS NULL AND cancelled_at IS NULL AND created_at <= unixepoch()-?1 UNION ALL SELECT 'claim', card_claims.card, card_claims.claimant, unixepoch()-cards.updated_at FROM card_claims JOIN cards ON cards.actor = card_claims.card WHERE cards.updated_at <= unixepoch()-?1 ORDER BY age DESC, 2 LIMIT ?2 OFFSET ?3").map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![older_than, limit, offset], |row| {
+            Ok(serde_json::json!({"kind": row.get::<_, String>(0)?, "id": row.get::<_, String>(1)?, "owner": row.get::<_, String>(2)?, "age": row.get::<_, i64>(3)?}))
+        })
+        .map_err(db_err)?;
+    Ok(Json(rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?))
 }
 
 #[derive(Clone)]
@@ -1017,6 +1061,20 @@ impl BoardMcp {
             .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
     }
 
+    #[tool(
+        description = "List stale work, oldest first: unacknowledged handoffs and claimed cards not updated for older_than seconds"
+    )]
+    async fn list_stale_work(
+        &self,
+        Parameters(q): Parameters<StaleQuery>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Json(result) = stale(State(self.db.clone()), Query(q))
+            .await
+            .map_err(mcp_write_error)?;
+        serde_json::to_string(&result)
+            .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
+    }
+
     #[tool(description = "Read current board cards")]
     async fn read_cards(&self) -> Result<String, rmcp::ErrorData> {
         let Json(result) = cards(State(self.db.clone()))
@@ -1103,6 +1161,7 @@ fn app_with_context(
         .route("/handoffs/{id}/ack", post(acknowledge))
         .route("/handoffs/{id}/cancel", post(cancel_handoff))
         .route("/pending/{recipient}", get(pending))
+        .route("/stale", get(stale))
         .with_state(state)
         .layer(Extension(identities))
         .layer(Extension(context_identities.clone()))
@@ -1352,7 +1411,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_writes_use_request_identity_and_recipient() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
+        db.execute_batch("CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER, created_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
             db.clone(),
@@ -1512,7 +1571,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_write_context_returns_id_usable_as_context_ref() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (7,'agent-a','old','old',unixepoch(),NULL)").unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER, created_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT); INSERT INTO entries VALUES (7,'agent-a','old','old',unixepoch(),NULL)").unwrap();
         migrate_entries(&mut db).unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
@@ -1833,7 +1892,7 @@ mod tests {
     #[tokio::test]
     async fn signals_require_existing_context_and_preserve_legacy_reads() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
+        db.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','shared context',unixepoch(),NULL); CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER, created_at INTEGER); INSERT INTO handoffs(id,sender,recipient,content,acknowledged_at) VALUES('old','agent-a','agent-b','legacy text',NULL)").unwrap();
         db.execute("INSERT INTO handoffs(id,sender,recipient,content) VALUES('json-legacy','agent-a','agent-b',?1)", [r#"{"action":"Review","context_refs":[1]}"#]).unwrap();
         let db = Arc::new(Mutex::new(db));
         let router = app(
@@ -2122,6 +2181,94 @@ mod tests {
         assert_eq!(format, "legacy");
     }
 
+    #[tokio::test]
+    async fn stale_lists_handoffs_written_during_rollback_after_reupgrade() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER);
+             INSERT INTO handoffs(id, sender, recipient, content) VALUES ('existing', 'a', 'b', 'legacy');
+             CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL);",
+        )
+        .unwrap();
+
+        migrate_handoffs(&mut db).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE handoffs SET created_at=1 WHERE id='existing' AND created_at IS NOT NULL",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        db.execute(
+            "INSERT INTO handoffs(id, sender, recipient, content, format) VALUES (?1, ?2, ?3, ?4, 'signal-v1') ON CONFLICT(id) DO NOTHING",
+            params!["rollback", "a", "b", r#"{"action":"Review","context_refs":[1]}"#],
+        )
+        .unwrap();
+
+        migrate_handoffs(&mut db).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT created_at FROM handoffs WHERE id='existing'",
+                [],
+                |row| { row.get::<_, i64>(0) }
+            )
+            .unwrap(),
+            1
+        );
+        let Json(rows) = stale(
+            State(Arc::new(Mutex::new(db))),
+            Query(StaleQuery {
+                older_than: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["existing", "rollback"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_lists_old_pending_handoffs_and_idle_claims_oldest_first() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT, recipient TEXT, content TEXT, acknowledged_at INTEGER); INSERT INTO handoffs VALUES('old','a','agent-b','x',NULL),('acked','a','agent-b','x',1); CREATE TABLE cards(actor TEXT PRIMARY KEY, body TEXT, updated_at INTEGER); CREATE TABLE card_claims(card TEXT PRIMARY KEY, claimant TEXT NOT NULL); INSERT INTO cards VALUES('idle','{}',unixepoch()-9000),('fresh','{}',unixepoch()); INSERT INTO card_claims VALUES('idle','agent-c'),('fresh','agent-d')").unwrap();
+        migrate_handoffs(&mut db).unwrap();
+        db.execute_batch("UPDATE handoffs SET created_at=unixepoch()-5000")
+            .unwrap();
+        let router = app(Arc::new(Mutex::new(db)), Arc::new(HashMap::new()));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/stale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let rows: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (
+                    r["kind"].as_str().unwrap(),
+                    r["id"].as_str().unwrap(),
+                    r["owner"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [("claim", "idle", "agent-c"), ("handoff", "old", "agent-b")]
+        );
+        assert!(rows[0]["age"].as_i64().unwrap() >= 9000);
+    }
+
     #[test]
     fn pending_signals_pin_entries_until_acknowledged_or_cancelled() {
         let db = Connection::open_in_memory().unwrap();
@@ -2136,7 +2283,7 @@ mod tests {
     #[tokio::test]
     async fn writer_identity_and_recipient_acknowledgement() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
+        db.execute_batch("CREATE TABLE handoffs(id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL, acknowledged_at INTEGER, format TEXT NOT NULL DEFAULT 'legacy', cancelled_at INTEGER, created_at INTEGER); CREATE TABLE entries(id INTEGER PRIMARY KEY, actor TEXT, topic TEXT, content TEXT, created_at INTEGER, item TEXT, recipient TEXT); INSERT INTO entries(id,actor,topic,content,created_at,item) VALUES (1,'agent-a','task','context',unixepoch(),NULL)").unwrap();
         let db = Arc::new(Mutex::new(db));
         let identities = Arc::new(HashMap::from([
             ("agent-a".into(), "a".repeat(32)),
