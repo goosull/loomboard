@@ -11,6 +11,19 @@ use std::{
 };
 
 const RETRY_MILLIS: i64 = 30_000;
+const AUTOMATION_RUNS_LIMIT: &str = "20";
+const STUCK_RUN_MILLIS: i64 = 2 * 60 * 60 * 1000;
+const TERMINAL_RUN_STATUSES: [&str; 9] = [
+    "completed",
+    "failed",
+    "cancelled",
+    "canceled",
+    "dispatch_failed",
+    "skipped_precheck",
+    "skipped_missed",
+    "skipped_unavailable",
+    "skipped_needs_interactive_auth",
+];
 
 static WAKE_LOG: OnceLock<PathBuf> = OnceLock::new();
 
@@ -45,6 +58,7 @@ struct Recipient {
     id: String,
     webhook_url: Option<String>,
     ready_command: Option<Vec<String>>,
+    ready: Option<AutomationReady>,
     wake_command: Option<Vec<String>>,
     /// Optional entry-wake mode, in addition to handoff wakes.
     entries: Option<EntryWake>,
@@ -62,6 +76,91 @@ struct EntryWake {
     roles: Vec<String>,
     #[serde(default)]
     exclude_actors: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct AutomationReady {
+    automation: String,
+    workspace: Option<String>,
+    #[serde(default = "default_orca")]
+    orca: String,
+    #[serde(default = "default_ready_timeout_secs")]
+    timeout_secs: u64,
+}
+
+fn default_orca() -> String {
+    "orca".into()
+}
+
+fn default_ready_timeout_secs() -> u64 {
+    4
+}
+
+fn workspace_idle(workspace: &str, agents: &serde_json::Value) -> bool {
+    agents["ok"] == true
+        && agents["result"]["agents"].as_array().is_some_and(|agents| {
+            agents
+                .iter()
+                .all(|agent| agent["worktreeId"].as_str() != Some(workspace))
+        })
+}
+
+fn runs_idle(automation: &str, runs: &serde_json::Value, now: i64) -> bool {
+    runs["ok"] == true
+        && runs["result"]["runs"].as_array().is_some_and(|runs| {
+            runs.iter().all(|run| {
+                let started = run["startedAt"].as_i64().max(run["createdAt"].as_i64());
+                run["automationId"].as_str() == Some(automation)
+                    && (run["status"]
+                        .as_str()
+                        .is_some_and(|status| TERMINAL_RUN_STATUSES.contains(&status))
+                        || started.is_some_and(|started| started < now - STUCK_RUN_MILLIS))
+            })
+        })
+}
+
+async fn orca_json(ready: &AutomationReady, args: &[&str]) -> Option<serde_json::Value> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(ready.timeout_secs),
+        tokio::process::Command::new(&ready.orca)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    output
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&output.stdout).ok())
+        .flatten()
+}
+
+async fn automation_ready(ready: &AutomationReady) -> bool {
+    if let Some(workspace) = &ready.workspace {
+        let agents = orca_json(ready, &["agent", "list", "--state", "working", "--json"]).await;
+        if !agents.is_some_and(|agents| workspace_idle(workspace, &agents)) {
+            return false;
+        }
+    }
+    orca_json(
+        ready,
+        &[
+            "automations",
+            "runs",
+            "--id",
+            &ready.automation,
+            "--limit",
+            AUTOMATION_RUNS_LIMIT,
+            "--json",
+        ],
+    )
+    .await
+    .zip(now_millis().ok())
+    .is_some_and(|(runs, now)| runs_idle(&ready.automation, &runs, now))
 }
 
 impl EntryWake {
@@ -90,12 +189,14 @@ impl EntryWake {
     }
 }
 
+enum Ready {
+    Command(Vec<String>),
+    Automation(AutomationReady),
+}
+
 enum Wake {
     Webhook(Url),
-    Command {
-        ready: Vec<String>,
-        wake: Vec<String>,
-    },
+    Command { ready: Ready, wake: Vec<String> },
 }
 
 async fn command(args: &[String]) -> Result<bool, &'static str> {
@@ -250,7 +351,14 @@ fn now_millis() -> Result<i64, &'static str> {
 
 async fn is_ready(wake: &Wake) -> Result<bool, &'static str> {
     match wake {
-        Wake::Command { ready, .. } => command(ready).await,
+        Wake::Command {
+            ready: Ready::Command(ready),
+            ..
+        } => command(ready).await,
+        Wake::Command {
+            ready: Ready::Automation(ready),
+            ..
+        } => Ok(automation_ready(ready).await),
         Wake::Webhook(_) => Ok(true),
     }
 }
@@ -439,18 +547,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if recipient.id.is_empty() || !seen.insert(recipient.id.clone()) {
                 return Err("invalid recipient");
             }
-            let wake = match (
-                recipient.webhook_url,
-                recipient.ready_command,
-                recipient.wake_command,
-            ) {
+            let ready = match (recipient.ready_command, recipient.ready) {
+                (Some(ready), None) if !ready.is_empty() && !ready[0].is_empty() => {
+                    Some(Ready::Command(ready))
+                }
+                (None, Some(ready)) if !ready.automation.is_empty() => {
+                    Some(Ready::Automation(ready))
+                }
+                (None, None) => None,
+                _ => return Err("invalid wake configuration"),
+            };
+            let wake = match (recipient.webhook_url, ready, recipient.wake_command) {
                 (Some(url), None, None) => Wake::Webhook(trusted_url(&url)?),
-                (None, Some(ready), Some(wake))
-                    if !ready.is_empty()
-                        && !wake.is_empty()
-                        && !ready[0].is_empty()
-                        && !wake[0].is_empty() =>
-                {
+                (None, Some(ready), Some(wake)) if !wake.is_empty() && !wake[0].is_empty() => {
                     Wake::Command { ready, wake }
                 }
                 _ => return Err("invalid wake configuration"),
@@ -551,7 +660,7 @@ mod tests {
         let hook = Wake::Webhook(base.join("/hook").unwrap());
         let client = Client::new();
         let busy = Wake::Command {
-            ready: vec!["/usr/bin/false".into()],
+            ready: Ready::Command(vec!["/usr/bin/false".into()]),
             wake: vec!["/usr/bin/true".into()],
         };
         poll(&client, &db, &base, "agent-b", &busy, || Ok(100_000))
@@ -562,7 +671,7 @@ mod tests {
             .unwrap();
         assert_eq!(attempts, 0);
         let failed = Wake::Command {
-            ready: vec!["/usr/bin/true".into()],
+            ready: Ready::Command(vec!["/usr/bin/true".into()]),
             wake: vec!["/usr/bin/false".into()],
         };
         assert!(
@@ -572,7 +681,7 @@ mod tests {
         );
         assert!(!reserve(&db, "agent-b", "first", 101_000).unwrap());
         let ready = Wake::Command {
-            ready: vec!["/usr/bin/true".into()],
+            ready: Ready::Command(vec!["/usr/bin/true".into()]),
             wake: vec!["/usr/bin/true".into()],
         };
         poll(&client, &db, &base, "agent-b", &ready, || Ok(130_000))
@@ -700,7 +809,7 @@ mod tests {
         assert_eq!(hooks.lock().unwrap().len(), 1);
         // A failed wake leaves the cursor in place.
         let failing = Wake::Command {
-            ready: vec!["/usr/bin/true".into()],
+            ready: Ready::Command(vec!["/usr/bin/true".into()]),
             wake: vec!["/usr/bin/false".into()],
         };
         entries.lock().unwrap().push(
@@ -716,6 +825,26 @@ mod tests {
             .unwrap();
         assert_eq!(seen, 6);
         server.abort();
+    }
+
+    #[test]
+    fn automation_ready_needs_idle_workspace_and_no_recent_open_run() {
+        let agents =
+            serde_json::json!({"ok":true,"result":{"agents":[{"worktreeId":"folder:other"}]}});
+        assert!(workspace_idle("folder:mine", &agents));
+        assert!(!workspace_idle("folder:other", &agents));
+        let now = 10 * STUCK_RUN_MILLIS;
+        let run = |status: &str, at: i64| serde_json::json!({"automationId":"a1","status":status,"createdAt":at,"startedAt":at});
+        let page = |runs: Vec<serde_json::Value>| serde_json::json!({"ok":true,"result":{"runs":runs,"nextCursor":"next"}});
+        let old = now - STUCK_RUN_MILLIS - 1;
+        let history = vec![run("completed", now), run("dispatched", old)];
+        assert!(runs_idle("a1", &page(history.clone()), now));
+        assert!(!runs_idle("a2", &page(history), now));
+        assert!(!runs_idle(
+            "a1",
+            &page(vec![run("running", now - 1000)]),
+            now
+        ));
     }
 
     #[test]

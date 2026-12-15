@@ -28,6 +28,10 @@ type Db = Arc<Mutex<Connection>>;
 type ApiError = (StatusCode, &'static str);
 type Identities = Arc<HashMap<String, String>>;
 
+const PROXY_USAGE: &str =
+    "usage: loomboard proxy --listen <loopback addr:port> --upstream <host:port>";
+const PROXY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn read_context_identities(path: &FilePath) -> Result<HashMap<String, String>, &'static str> {
     let mut file = std::fs::File::open(path).map_err(|_| "cannot open context identities")?;
     let metadata = file
@@ -1102,8 +1106,47 @@ fn app_with_context(
         ))
 }
 
+async fn serve_proxy(listener: tokio::net::TcpListener, upstream: String) {
+    loop {
+        let Ok((mut client, _)) = listener.accept().await else {
+            continue;
+        };
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(mut server)) = tokio::time::timeout(
+                PROXY_CONNECT_TIMEOUT,
+                tokio::net::TcpStream::connect(upstream),
+            )
+            .await
+            {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            }
+        });
+    }
+}
+
+async fn proxy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [flag_listen, listen, flag_upstream, upstream] = args else {
+        return Err(PROXY_USAGE.into());
+    };
+    let listen: std::net::SocketAddr = listen.parse()?;
+    if flag_listen != "--listen" || flag_upstream != "--upstream" || !listen.ip().is_loopback() {
+        return Err(PROXY_USAGE.into());
+    }
+    serve_proxy(
+        tokio::net::TcpListener::bind(listen).await?,
+        upstream.clone(),
+    )
+    .await;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|command| command == "proxy") {
+        return proxy(&args[2..]).await;
+    }
     let contents = std::fs::read_to_string(env::var("BOARD_IDENTITIES_FILE")?)?;
     let identities: HashMap<String, String> = serde_json::from_str(&contents).map_err(|error| {
         format!(
@@ -1189,6 +1232,27 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn proxy_forwards_bytes_both_ways() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut buffer = [0; 4];
+            socket.read_exact(&mut buffer).await.unwrap();
+            socket.write_all(&buffer).await.unwrap();
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_proxy(listener, upstream_addr));
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"ping");
+    }
 
     #[tokio::test]
     async fn competing_card_claims_have_one_owner() {
