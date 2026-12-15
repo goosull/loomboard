@@ -3,18 +3,40 @@ use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::{
     env,
-    io::Read,
+    io::{Read, Write},
     net::IpAddr,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const RETRY_MILLIS: i64 = 30_000;
 
+static WAKE_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+fn record_wake(recipient: &str, target: &str, result: &str) {
+    let line = format!(
+        "{}\t{recipient}\t{target}\t{result}\n",
+        now_millis().unwrap_or(0)
+    );
+    let file = WAKE_LOG.get().and_then(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
+    let _ = match file {
+        Some(mut file) => file.write_all(line.as_bytes()),
+        None => std::io::stderr().write_all(line.as_bytes()),
+    };
+}
+
 #[derive(Deserialize)]
 struct Config {
     board_url: String,
     state_file: String,
+    wake_log: Option<PathBuf>,
     recipients: Vec<Recipient>,
 }
 
@@ -186,14 +208,34 @@ async fn poll(
         .await
         .map_err(|_| "invalid pending response")?;
     let pending_json = serde_json::to_string(&ids).map_err(|_| "invalid pending response")?;
-    db.execute("DELETE FROM attempts WHERE recipient = ?1 AND handoff NOT IN (SELECT value FROM json_each(?2))", params![recipient, pending_json]).map_err(|_| "cannot prune wake state")?;
+    let cleared = db
+        .prepare("DELETE FROM attempts WHERE recipient = ?1 AND handoff NOT IN (SELECT value FROM json_each(?2)) RETURNING handoff")
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![recipient, pending_json], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|_| "cannot prune wake state")?;
+    for handoff in cleared {
+        record_wake(
+            recipient,
+            &format!("handoff:{handoff}"),
+            "no longer pending",
+        );
+    }
     if let Some(id) = ids.first() {
         if !is_ready(wake).await? {
             return Ok(());
         }
         let now = clock()?;
         if reserve(db, recipient, id, now).map_err(|_| "cannot reserve wake")? {
-            fire(client, wake, serde_json::json!({"handoff_id": id}), &[]).await?;
+            let result = fire(client, wake, serde_json::json!({"handoff_id": id}), &[]).await;
+            record_wake(
+                recipient,
+                &format!("handoff:{id}"),
+                result.err().unwrap_or("woke"),
+            );
+            result?;
         }
     }
     Ok(())
@@ -369,7 +411,13 @@ async fn wake_entry(
         ("LOOMBOARD_ITEM", text("item")),
         ("LOOMBOARD_ACTOR", text("actor")),
     ];
-    fire(client, wake, body, &env).await?;
+    let result = fire(client, wake, body, &env).await;
+    record_wake(
+        id,
+        &format!("entry:{}", entry["id"]),
+        result.err().unwrap_or("woke"),
+    );
+    result?;
     db.execute("DELETE FROM attempts WHERE recipient = ?1", [&key])
         .map_err(|_| "cannot prune wake state")?;
     Ok(true)
@@ -380,6 +428,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = env::var("LOOMBOARD_SUBSCRIBER_CONFIG").map_err(|_| "missing configuration file")?;
     let config = private_config(Path::new(&path))?;
     let board = trusted_url(&config.board_url)?;
+    if let Some(path) = config.wake_log {
+        let _ = WAKE_LOG.set(path);
+    }
     let mut seen = std::collections::HashSet::new();
     let recipients = config
         .recipients
@@ -458,6 +509,8 @@ mod tests {
 
     #[tokio::test]
     async fn retries_wakes_and_serializes_each_recipient() {
+        let log = env::temp_dir().join(format!("loomboard-wake-log-{}", std::process::id()));
+        WAKE_LOG.set(log.clone()).unwrap();
         let state = Arc::new(Mutex::new((
             vec!["first".to_string(), "second".to_string()],
             Vec::<String>::new(),
@@ -561,6 +614,11 @@ mod tests {
             .query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        assert!(log_text.contains("\tagent-a\thandoff:first\twake request failed\n"));
+        assert!(log_text.contains("\tagent-a\thandoff:first\twoke\n"));
+        assert!(log_text.contains("\tagent-a\thandoff:first\tno longer pending\n"));
         server.abort();
     }
 
