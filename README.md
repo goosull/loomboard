@@ -120,9 +120,7 @@ Topic taxonomy: `signal:<role>` is actionable for that role. Roles are open stri
 
 The subscriber reads `GET /entries?after_id=` from the lowest cursor of the entry-mode recipients, paging 200 entries at a time until a page is short, and keeps a last-seen entry id per recipient in its state file, starting at the newest entry so history is not replayed. Each cycle sends at most one wake per recipient, for the newest matching entry, with only `entry_id`, `topic`, `item` and `actor` (no content). A webhook receives them as JSON; a `wake_command` receives them as the environment variables `LOOMBOARD_ENTRY_ID`, `LOOMBOARD_TOPIC`, `LOOMBOARD_ITEM` and `LOOMBOARD_ACTOR` (handoff wake commands get none). Recipients advance independently: one that is busy or failing keeps its own cursor and does not hold back the others. The cursor advances only after a successful wake; a failed wake or readiness check is retried after the 30 second cooldown. Delivery is at least once: deduplicate by `entry_id`. Use handoffs when work must be acknowledged.
 
-## Orca decision adapter (optional)
-
-`adapters/orca/` captures owner decisions from Orca items into the decision ledger. `python3 adapters/orca/collect.py` prints new owner comments on the items of every local bot as JSON and exits 1 when there are none, so it can be an Orca automation `--precheck`; its state lives in `~/.local/state/loomboard-orca-adapter/`. The automation prompt in `adapters/orca/prompt.md` turns each event into at most one summarized record and acks it with `collect.py --ack <event>`. For a backfill, `collect.py --days 14` and `memory_lines.py <files>` print candidates without touching the state. Tests: `python3 -m unittest discover -s adapters/orca/tests`.
+## Ledger client
 
 `clients/lb-client.py` reads the ledger through a stdio bridge named by `LOOMBOARD_BRIDGE`: `preflight <words> [--scope s]` and `decisions-for <scope>` print one line per decision (id, date, text, source URL) and exit 0 even with no match. Tests: `python3 -m unittest discover -s clients/tests`.
 

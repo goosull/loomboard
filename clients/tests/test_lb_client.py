@@ -15,7 +15,7 @@ class ClientTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "calls"
             env = {**os.environ, "LOOMBOARD_BRIDGE": str(HERE / "fake_bridge.py"), "FAKE_BRIDGE_LOG": str(log)}
-            out = subprocess.run([sys.executable, str(CLIENT), *args], env=env, capture_output=True, text=True)
+            out = subprocess.run([sys.executable, str(CLIENT), *args], env=env, capture_output=True, text=True, check=False)
             return out, [json.loads(line) for line in log.read_text().splitlines()]
 
     def test_preflight(self):

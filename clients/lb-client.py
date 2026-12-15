@@ -56,7 +56,7 @@ class Bridge:
 
 def lines(rows):
     for d in rows:
-        day = datetime.datetime.fromtimestamp(d["created_at"], datetime.timezone.utc).strftime("%Y-%m-%d")
+        day = datetime.datetime.fromtimestamp(d["created_at"], datetime.UTC).strftime("%Y-%m-%d")
         print(f"{d['id']}\t{day}\t{d['text']}\t{d.get('source_url') or ''}")
 
 

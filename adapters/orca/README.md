@@ -22,3 +22,7 @@ The report also carries `repeat_corrections_14d`, the `count` from `GET /decisio
 It reads every page (`limit=200`, `offset=0,200,...` until a page is shorter than 200) twice. `--apply` is disabled (report only, with `report_only` in the report) unless a `limit=1` probe returns at most one row (the server pages), both reads succeed, and both return the same decision ids and statuses.
 
 Test: `cargo test --bin loomboard drift` (no network).
+
+## Decision capture
+
+This folder also captures owner decisions from Orca items into the decision ledger. `python3 adapters/orca/collect.py` prints new owner comments on the items of every local bot as JSON and exits 1 when there are none, so it can be an Orca automation `--precheck`; its state lives in `~/.local/state/loomboard-orca-adapter/`. The automation prompt in `adapters/orca/prompt.md` turns each event into at most one summarized record and acks it with `collect.py --ack <event>`. For a backfill, `collect.py --days 14` and `memory_lines.py <files>` print candidates without touching the state. Tests: `python3 -m unittest discover -s adapters/orca/tests`.

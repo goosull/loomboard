@@ -1,10 +1,11 @@
 import hashlib
 import json
 import sys
+from pathlib import Path
 
 
 def lines(path):
-    text = open(path, encoding="utf-8").read()
+    text = Path(path).read_text(encoding="utf-8")
     if text.startswith("---\n"):
         text = text.split("\n---\n", 1)[1]
     for line in text.splitlines():

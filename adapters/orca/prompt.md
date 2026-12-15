@@ -10,7 +10,7 @@ For each event, write zero or one decision record:
 - `tags`: two to five topic words (each at most 64 characters) from the item title, plus the kind: `decision`, `wait` or `instruction`.
 - `scope`: the bot or project names the decision applies to; an empty list when it applies everywhere.
 - `status`: `active`, or `waiting-on:<who>` for a wait.
-- `expected_state`: only when the decision adds, removes or changes an automation, for example `{"automation": "<name>", "state": "removed"}`, `{"automation": "<name>", "state": "enabled", "cadence": "every 30 min"}`.
+- `expected_state`: only when the decision turns one specific automation on, off or removes it, or sets its schedule, and `orca automations list --json` (plus `--environment <name>` for each paired machine) shows which automation it is. Shape: `{"automation": "<id>", "state": "enabled"|"disabled"|"removed", "cadence": "<rrule>"}`. Use the automation's `id`. Add `cadence` only when the automation's current `rrule` already matches the decision, copied exactly. Use `removed` only when the decision says to delete it and its id is known. Otherwise leave `expected_state` out.
 - `source_url`: the event's `link`. `dedupe_key`: the event's `event`.
 
 Before each write, call `search_decisions` with `q` set to one or two key words (every word must match the text or tags). If an active decision on the same subject says something different and the new one replaces it, call `record_decision` with `supersedes_id` set to the old id; that retires the old one in the same write, so do not also call `supersede_decision`. Otherwise call `record_decision`. It answers `decision saved: <id>`; a repeated `dedupe_key` answers with the existing id and changes nothing.
