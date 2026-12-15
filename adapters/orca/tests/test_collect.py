@@ -26,6 +26,12 @@ class CollectTest(unittest.TestCase):
         by_id = {e["id"]: e for e in FIXTURE["events"]}
         self.assertEqual(self.events(events=[by_id["e2"], by_id["e6"]]), [])
 
+    def test_label_names_are_masked_and_ambiguous_picks_skipped(self):
+        ask = {"questions": [{"prompt": "Refund?", "options": [{"label": "Refund member Jane Roe"}, {"label": "No refund"}]}]}
+        self.assertEqual(collect.picks(ask, "Refund member Jane Roe"), [{"question": "Refund?", "picked": "Refund member [name]"}])
+        ask["questions"][0]["options"][1]["label"] = "Refund member John Doe"
+        self.assertIsNone(collect.picks(ask, "Refund member Jane Roe"))
+
     def test_new_since(self):
         self.assertEqual([e["event"] for e in self.events(2500)], ["e9"])
 

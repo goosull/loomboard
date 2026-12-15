@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 
-from scrub import scrub, scrub_prose
+from scrub import scrub_prose
 
 STATE = Path.home() / ".local/state/loomboard-orca-adapter/state.json"
 
@@ -36,9 +36,13 @@ def picks(ask, text):
         return None
     found = []
     for q, line in zip(questions, lines, strict=True):
-        if line not in [(o.get("label") or "").strip() for o in q.get("options", [])]:
+        labels = [(o.get("label") or "").strip() for o in q.get("options", [])]
+        if line not in labels:
             return None
-        found.append({"question": scrub_prose(q.get("prompt"), 300), "picked": scrub(line, 120)})
+        picked = scrub_prose(line, 120)
+        if [scrub_prose(label, 120) for label in labels].count(picked) > 1:
+            return None
+        found.append({"question": scrub_prose(q.get("prompt"), 300), "picked": picked})
     return found
 
 
