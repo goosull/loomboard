@@ -393,7 +393,7 @@ async fn decisions(
     State(db): State<Db>,
     Query(filter): Query<DecisionQuery>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    find_decisions(db, filter, false)
+    find_decisions(db, filter, DecisionRead::Page)
 }
 
 /// Decisions matching the words plus those for the scope, in one call.
@@ -404,13 +404,19 @@ async fn preflight(
     // A single capped check: paging applies only to the plain decisions read.
     filter.limit = None;
     filter.offset = None;
-    find_decisions(db, filter, true)
+    find_decisions(db, filter, DecisionRead::Preflight)
+}
+
+enum DecisionRead {
+    Page,
+    Preflight,
+    FullScope,
 }
 
 fn find_decisions(
     db: Db,
     filter: DecisionQuery,
-    either: bool,
+    read: DecisionRead,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     let mut sql = String::from("SELECT id, text, tags, scope, source_url, supersedes_id, status, expected_state, actor, created_at FROM decisions WHERE 1=1");
     let mut args: Vec<String> = Vec::new();
@@ -434,15 +440,23 @@ fn find_decisions(
         args.push(scope);
         format!("(COALESCE(json_array_length(scope),0)=0 OR EXISTS (SELECT 1 FROM json_each(scope) WHERE value=?{}))", args.len())
     });
-    let default_limit = if scoped.is_some() && !either { 100 } else { 50 };
-    let limit = filter.limit.unwrap_or(default_limit).clamp(1, 200);
-    let offset = filter.offset.unwrap_or(0).max(0);
-    let glue = if either { " OR " } else { " AND " };
+    let preflight = matches!(read, DecisionRead::Preflight);
+    let default_limit = if scoped.is_some() && !preflight {
+        100
+    } else {
+        50
+    };
+    let glue = if preflight { " OR " } else { " AND " };
     let conds: Vec<String> = words.into_iter().chain(scoped).collect();
     if !conds.is_empty() {
         sql.push_str(&format!(" AND ({})", conds.join(glue)));
     }
-    sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit} OFFSET {offset}"));
+    sql.push_str(" ORDER BY id DESC");
+    if !matches!(read, DecisionRead::FullScope) {
+        let limit = filter.limit.unwrap_or(default_limit).clamp(1, 200);
+        let offset = filter.offset.unwrap_or(0).max(0);
+        sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+    }
     let db = db
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"))?;
@@ -967,8 +981,7 @@ impl BoardMcp {
             scope: Some(s.scope),
             ..Default::default()
         };
-        let Json(result) = decisions(State(self.db.clone()), Query(filter))
-            .await
+        let Json(result) = find_decisions(self.db.clone(), filter, DecisionRead::FullScope)
             .map_err(mcp_write_error)?;
         serde_json::to_string(&result)
             .map_err(|_| rmcp::ErrorData::internal_error("board encoding failed", None))
@@ -2283,6 +2296,39 @@ mod tests {
             created
         );
         assert_eq!(get("/decisions?q=Second").await, Vec::<i64>::new());
+    }
+
+    #[tokio::test]
+    async fn decisions_for_scope_returns_every_matching_decision() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(DECISIONS_SCHEMA).unwrap();
+        db.execute_batch(
+            r#"WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 201)
+               INSERT INTO decisions(id, text, scope) SELECT id, 'Scoped', '["project-a"]' FROM ids;
+               INSERT INTO decisions(id, text, scope, status) VALUES
+                   (202, 'Global', '[]', 'active'),
+                   (203, 'Waiting', '["project-a"]', 'waiting'),
+                   (204, 'Superseded', '["project-a"]', 'superseded'),
+                   (205, 'Other scope', '["project-b"]', 'active');"#,
+        )
+        .unwrap();
+        let board = BoardMcp {
+            db: Arc::new(Mutex::new(db)),
+            identities: Arc::new(HashMap::new()),
+            context_identities: ContextIdentities::default(),
+        };
+        let result = board
+            .decisions_for_scope(Parameters(ScopeName {
+                scope: "project-a".into(),
+            }))
+            .await
+            .unwrap();
+        let decisions: Vec<serde_json::Value> = serde_json::from_str(&result).unwrap();
+        let ids: Vec<_> = decisions
+            .iter()
+            .map(|decision| decision["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, (1..=203).rev().collect::<Vec<_>>());
     }
 
     #[test]
