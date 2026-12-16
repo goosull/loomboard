@@ -1,4 +1,4 @@
-//! Known differences from the Python capture hook scrub: token-shaped strings next to a combining mark, case-insensitive dotted and dotless i (i, ı, İ), and letters that differ between the regex crate Unicode 16 tables and the deployed Python Unicode 15.
+//! Capture tool counts for each turn.
 
 use regex::Regex;
 use serde_json::Value;
@@ -12,6 +12,10 @@ use std::{
     time::Duration,
 };
 
+const TALLY_PREFIX: &str = "turn; tools ";
+
+// The text scrub is retained for its Python parity tests.
+#[cfg(test)]
 static SCRUB: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     [
         (r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[KEY]"),
@@ -36,17 +40,16 @@ static SCRUB: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     .map(|(pattern, rep)| (Regex::new(pattern).unwrap(), rep))
     .collect()
 });
-static MARK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:[-*>]\s*)?(?:\*\*)?(PROGRESS|DECISION):(?:\*\*)?\s*(.*)$").unwrap()
-});
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----BEGIN|\beyJ[A-Za-z0-9_-]{8,}\.|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bgh[pousr]_|\bxox[abprs]-|(?i:bearer\s+\S{8,})").unwrap()
 });
 
+#[cfg(test)]
 fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
 }
 
+#[cfg(test)]
 fn scrub(s: &str, n: usize) -> String {
     let mut s = s.to_string();
     for (rx, rep) in SCRUB.iter() {
@@ -59,27 +62,6 @@ fn scrub(s: &str, n: usize) -> String {
         .chars()
         .take(n)
         .collect()
-}
-
-fn summary_of(text: &Value) -> Option<String> {
-    let lines = text.as_str()?.split(|c| {
-        matches!(
-            c,
-            '\n' | '\r'
-                | '\x0b'
-                | '\x0c'
-                | '\x1c'
-                | '\x1d'
-                | '\x1e'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        )
-    });
-    lines.filter_map(|line| MARK.captures(line)).find_map(|m| {
-        (!m[2].trim_matches(is_space).is_empty())
-            .then(|| format!("{}: {}", &m[1], scrub(&m[2], 200)))
-    })
 }
 
 fn append(path: &Path, line: &str) -> Option<()> {
@@ -146,6 +128,19 @@ fn capture(bot: Option<&String>) -> Option<()> {
         .map(|b| format!("{b:02x}"))
         .collect::<String>()[..10]
         .into();
+    let entry = capture_entry(&d, bot, &state, &key)?;
+    if unsafe { libc::fork() } != 0 {
+        return None;
+    }
+    unsafe { libc::setsid() };
+    let token = fs::read_to_string(cfg_dir.join(format!("{bot}.token")))
+        .ok()?
+        .trim()
+        .to_string();
+    send(&cfg, &token, &state, entry)
+}
+
+fn capture_entry(d: &Value, bot: &str, state: &Path, key: &str) -> Option<String> {
     let tally = state.join(format!("tally-{key}.jsonl"));
     let ev = d["hook_event_name"].as_str();
     if let Some("PostToolUse" | "PostToolUseFailure") = ev {
@@ -155,15 +150,19 @@ fn capture(bot: Option<&String>) -> Option<()> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_:.-".contains(c));
         let t = Value::from(if valid { tn } else { "[other]" });
-        return append(
+        append(
             &tally,
             &format!("{{\"t\": {t}, \"ok\": {}}}", ev == Some("PostToolUse")),
-        );
+        )?;
+        return None;
     }
     if !matches!(ev, Some("Stop" | "SubagentStop")) {
         return None;
     }
     let rows = take_jsonl(&tally)?;
+    if rows.is_empty() {
+        return None;
+    }
     let mut tools: Vec<(String, usize)> = Vec::new();
     let mut fails = 0;
     for row in &rows {
@@ -178,13 +177,8 @@ fn capture(bot: Option<&String>) -> Option<()> {
         }
     }
     tools.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    let summary = summary_of(&d["last_assistant_message"]);
-    if summary.is_none() && rows.is_empty() {
-        return None;
-    }
     let mut line = format!(
-        "{}; tools {}",
-        summary.as_deref().unwrap_or("turn"),
+        "{TALLY_PREFIX}{}",
         tools
             .iter()
             .take(6)
@@ -200,20 +194,25 @@ fn capture(bot: Option<&String>) -> Option<()> {
     if SECRET.is_match(&content) {
         return None;
     }
-    let entry = format!(
+    Some(format!(
         "{{\"topic\": {}, \"content\": {}}}",
         Value::from(format!("capture-{bot}")),
         Value::from(content)
-    );
-    if unsafe { libc::fork() } != 0 {
-        return None;
-    }
-    unsafe { libc::setsid() };
-    let token = fs::read_to_string(cfg_dir.join(format!("{bot}.token")))
-        .ok()?
-        .trim()
-        .to_string();
-    send(&cfg, &token, &state, entry)
+    ))
+}
+
+fn take_pending_tallies(path: &Path) -> Option<Vec<String>> {
+    let mut queue = take_jsonl(path)?;
+    // Older versions also queued entries with assistant text as the prefix.
+    queue.retain(|row| {
+        serde_json::from_str::<Value>(row).is_ok_and(|entry| {
+            entry["summary"].is_null()
+                && entry["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with(TALLY_PREFIX))
+        })
+    });
+    Some(queue)
 }
 
 fn send(cfg: &Value, token: &str, state: &Path, entry: String) -> Option<()> {
@@ -230,7 +229,7 @@ fn send(cfg: &Value, token: &str, state: &Path, entry: String) -> Option<()> {
         .as_str()
         .map(|u| format!("{}/entries", u.trim_end_matches('/')));
     let pending = state.join("pending.jsonl");
-    let mut queue = take_jsonl(&pending)?;
+    let mut queue = take_pending_tallies(&pending)?;
     queue.push(entry);
     runtime.block_on(async {
         for (i, body) in queue.iter().enumerate() {
@@ -302,18 +301,6 @@ mod tests {
         ("turn; tools Bashx2; src: orca chat 0123456789", false),
         ("xyzghp_x", false),
     ];
-    const SUMMARY_GOLDEN: &[(&str, Option<&str>)] = &[
-        (
-            "intro\n- **PROGRESS:** shipped notes.md to /tmp/x\nDECISION: later",
-            Some("PROGRESS: shipped [FILE] to [PATH]"),
-        ),
-        (
-            "> DECISION: use sk-FAKEfakeFAKEfake0000 here",
-            Some("DECISION: use [APIKEY] here"),
-        ),
-        ("PROGRESS:   \nPROGRESS: second", Some("PROGRESS: second")),
-        ("no marker here", None),
-    ];
 
     #[test]
     fn scrub_matches_python_golden() {
@@ -324,12 +311,99 @@ mod tests {
         for (input, expected) in SECRET_GOLDEN {
             assert_eq!(SECRET.is_match(input), *expected, "{input}");
         }
-        for (input, expected) in SUMMARY_GOLDEN {
-            assert_eq!(
-                summary_of(&Value::from(*input)).as_deref(),
-                *expected,
-                "{input}"
-            );
+    }
+
+    #[test]
+    fn capture_only_emits_tool_counts() {
+        use serde_json::json;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let state = std::env::temp_dir().join(format!(
+            "loomboard-capture-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let transcript = state.join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "DECISION: transcript marker"}]},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let event = |d| capture_entry(&d, "fixture", &state, "0123456789");
+        let message =
+            "Ordinary assistant text\n- **PROGRESS:** private work\n> DECISION: private choice";
+        let assistant_stop = event(json!({
+            "hook_event_name": "Stop",
+            "last_assistant_message": message,
+        }));
+        let tool_events = [
+            event(json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"})),
+            event(json!({"hook_event_name": "PostToolUseFailure", "tool_name": "Bash"})),
+            event(json!({"hook_event_name": "PostToolUse", "tool_name": "/private/fixture.txt"})),
+        ];
+        let turn = event(json!({
+            "hook_event_name": "SubagentStop",
+            "last_assistant_message": message,
+            "transcript_path": transcript,
+        }));
+        let repeated_stop = event(json!({
+            "hook_event_name": "Stop",
+            "last_assistant_message": "Ordinary assistant text",
+        }));
+        event(json!({"hook_event_name": "PostToolUse", "tool_name": "ghp_x"}));
+        let secret_stop = event(json!({"hook_event_name": "Stop"}));
+
+        let pending = state.join("pending.jsonl");
+        let queued_tally = json!({
+            "topic": "capture-fixture",
+            "content": "turn; tools Readx1; src: orca chat 0123456789",
+        })
+        .to_string();
+        for content in [
+            "PROGRESS: private work; tools Readx1; src: orca chat 0123456789",
+            "DECISION: private choice; tools Readx1; src: orca chat 0123456789",
+            "Ordinary assistant text; tools Readx1; src: orca chat 0123456789",
+        ] {
+            append(
+                &pending,
+                &json!({"topic": "capture-fixture", "content": content}).to_string(),
+            )
+            .unwrap();
         }
+        append(
+            &pending,
+            &json!({
+                "topic": "capture-fixture",
+                "content": "turn; tools Readx1; src: orca chat 0123456789",
+                "summary": "Ordinary assistant text",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        append(&pending, &queued_tally).unwrap();
+        let queued = take_pending_tallies(&pending).unwrap();
+        fs::remove_dir_all(&state).unwrap();
+
+        assert!(assistant_stop.is_none());
+        assert_eq!(tool_events, [None, None, None]);
+        assert!(repeated_stop.is_none());
+        assert!(secret_stop.is_none());
+        assert_eq!(queued, [queued_tally]);
+        let payload = turn.unwrap();
+        let expected = "turn; tools Bashx2,[other]x1; fail 1; src: orca chat 0123456789";
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload).unwrap(),
+            json!({"topic": "capture-fixture", "content": expected})
+        );
+        let entry: crate::Entry = serde_json::from_str(&payload).unwrap();
+        assert_eq!(entry.content, expected);
     }
 }
